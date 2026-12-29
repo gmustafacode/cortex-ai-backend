@@ -364,6 +364,27 @@ export const youtubeAdapter = {
             }
 
             const videoId = uploadRes.data?.id;
+            let thumbnailResult = {};
+            if (videoId && (post.thumbnailBuffer || post.thumbnailUrl)) {
+                try {
+                    thumbnailResult = await this.setThumbnail({
+                        accessToken: activeToken,
+                        videoId,
+                        thumbnailBuffer: post.thumbnailBuffer,
+                        thumbnailContentType: post.thumbnailContentType,
+                        thumbnailUrl: post.thumbnailUrl,
+                    });
+                } catch (thumbErr) {
+                    thumbnailResult = {
+                        thumbnailSet: false,
+                        thumbnailError:
+                            thumbErr?.response?.data?.error?.message ||
+                            thumbErr?.message ||
+                            "Failed to set custom YouTube thumbnail",
+                    };
+                }
+            }
+
             return {
                 id: videoId,
                 isShort,
@@ -371,11 +392,55 @@ export const youtubeAdapter = {
                 url: videoId
                     ? (isShort ? `https://www.youtube.com/shorts/${videoId}` : `https://www.youtube.com/watch?v=${videoId}`)
                     : null,
+                ...thumbnailResult,
                 raw: uploadRes.data,
             };
         } catch (err) {
             throw classifyProviderError("youtube", err);
         }
+    },
+
+    async setThumbnail({ accessToken, videoId, thumbnailBuffer, thumbnailContentType, thumbnailUrl }) {
+        let buffer = thumbnailBuffer;
+        let contentType = thumbnailContentType || "image/jpeg";
+
+        if (!buffer && thumbnailUrl) {
+            const imgRes = await axios.get(thumbnailUrl, { responseType: "arraybuffer", timeout: 30000 });
+            buffer = Buffer.from(imgRes.data);
+            contentType = imgRes.headers?.["content-type"] || "image/jpeg";
+        }
+
+        if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+            return { thumbnailSet: false };
+        }
+        if (buffer.length > 2 * 1024 * 1024) {
+            throw new AdapterError("YouTube thumbnail must be 2 MB or smaller.", {
+                code: "THUMBNAIL_TOO_LARGE",
+                status: 400,
+                needsAction: true,
+            });
+        }
+
+        const thumbRes = await axios.post(
+            `${YOUTUBE_UPLOAD_URL.replace("/videos", "/thumbnails/set")}?videoId=${encodeURIComponent(videoId)}`,
+            buffer,
+            {
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    "Content-Type": contentType,
+                    "Content-Length": String(buffer.length),
+                },
+                maxBodyLength: Infinity,
+                maxContentLength: Infinity,
+                timeout: 60000,
+            }
+        );
+
+        const item = thumbRes.data?.items?.[0];
+        return {
+            thumbnailSet: true,
+            thumbnailUrl: item?.high?.url || item?.medium?.url || item?.default?.url || thumbnailUrl || null,
+        };
     },
 
     async getAnalytics({ account, accessToken }) {

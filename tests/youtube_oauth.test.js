@@ -234,3 +234,99 @@ test("YouTube publish formats Shorts and Long Videos correctly", async () => {
         axios.put = origPut;
     }
 });
+
+test("YouTube publish uploads custom thumbnail and handles thumbnail errors gracefully", async () => {
+    const origPost = axios.post;
+    const origPut = axios.put;
+    let thumbCallUrl = "";
+
+    axios.post = async (url) => {
+        const u = String(url);
+        if (u.includes("upload/youtube/v3/videos")) {
+            return {
+                headers: { location: "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=thumb_test" },
+                data: {},
+            };
+        }
+        if (u.includes("upload/youtube/v3/thumbnails/set")) {
+            thumbCallUrl = u;
+            return {
+                data: { items: [{ high: { url: "https://i.ytimg.com/vi/vid789/hqdefault.jpg" } }] },
+            };
+        }
+        throw new Error(`Unexpected axios.post: ${u}`);
+    };
+
+    axios.put = async () => ({ data: { id: "vid789" } });
+
+    try {
+        await withEnv(
+            {
+                YOUTUBE_CLIENT_ID: PROD_CLIENT_ID,
+                YOUTUBE_CLIENT_SECRET: "unit-test-secret",
+                YOUTUBE_REDIRECT_URI: PROD_REDIRECT,
+            },
+            async () => {
+                const account = {
+                    accessToken: "valid-token",
+                    tokenExpiresAt: new Date(Date.now() + 3600_000),
+                    async save() {},
+                };
+
+                const res = await youtubeAdapter.publish({
+                    account,
+                    accessToken: "valid-token",
+                    post: {
+                        postType: "VIDEO",
+                        title: "Video With Thumbnail",
+                        contentText: "Description",
+                        videoBuffer: Buffer.from("fake-mp4-data"),
+                        videoMimeType: "video/mp4",
+                        thumbnailBuffer: Buffer.from("fake-jpeg-data"),
+                        thumbnailContentType: "image/jpeg",
+                    },
+                });
+                assert.equal(res.id, "vid789");
+                assert.match(thumbCallUrl, /thumbnails\/set\?videoId=vid789/);
+                assert.equal(res.thumbnailSet, true);
+                assert.equal(res.thumbnailUrl, "https://i.ytimg.com/vi/vid789/hqdefault.jpg");
+
+                // Simulate 403 error from YouTube on thumbnail upload (e.g., unverified channel)
+                axios.post = async (url) => {
+                    const u = String(url);
+                    if (u.includes("upload/youtube/v3/videos")) {
+                        return {
+                            headers: { location: "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=thumb_test2" },
+                            data: {},
+                        };
+                    }
+                    if (u.includes("upload/youtube/v3/thumbnails/set")) {
+                        const err = new Error("Forbidden");
+                        err.response = { status: 403, data: { error: { message: "Channel must be verified to upload custom thumbnails." } } };
+                        throw err;
+                    }
+                    throw new Error(`Unexpected axios.post: ${u}`);
+                };
+
+                const resWarn = await youtubeAdapter.publish({
+                    account,
+                    accessToken: "valid-token",
+                    post: {
+                        postType: "VIDEO",
+                        title: "Video With Rejected Thumbnail",
+                        contentText: "Description",
+                        videoBuffer: Buffer.from("fake-mp4-data"),
+                        thumbnailBuffer: Buffer.from("fake-jpeg-data"),
+                        thumbnailContentType: "image/jpeg",
+                    },
+                });
+                assert.equal(resWarn.id, "vid789");
+                assert.equal(resWarn.thumbnailSet, false);
+                assert.match(resWarn.thumbnailError, /verified/i);
+            }
+        );
+    } finally {
+        axios.post = origPost;
+        axios.put = origPut;
+    }
+});

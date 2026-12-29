@@ -21,10 +21,23 @@ const ALLOWED_VIDEO_MIMES = new Set([
     "video/x-matroska",
 ]);
 
+const ALLOWED_IMAGE_MIMES = new Set([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+]);
+
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 1024 * 1024 * 50 },
     fileFilter: (_req, file, cb) => {
+        if (file.fieldname === "thumbnail") {
+            if (!ALLOWED_IMAGE_MIMES.has(file.mimetype)) {
+                return cb(new Error(`Unsupported thumbnail type: ${file.mimetype}`));
+            }
+            return cb(null, true);
+        }
         if (!ALLOWED_VIDEO_MIMES.has(file.mimetype)) {
             return cb(new Error(`Unsupported video type: ${file.mimetype}`));
         }
@@ -45,7 +58,10 @@ router.post(
     "/publish",
     authorizePermissions(PERMISSIONS.content.publish),
     verifyPlatformAccess("youtube"),
-    upload.single("video"),
+    upload.fields([
+        { name: "video", maxCount: 1 },
+        { name: "thumbnail", maxCount: 1 },
+    ]),
     async (req, res) => {
         try {
             const ownerId = resolveWorkspaceOwnerId(req.user);
@@ -65,6 +81,9 @@ router.post(
                     ? body.tags.split(",").map((t) => t.trim()).filter(Boolean)
                     : [];
 
+            const videoFile = req.files?.video?.[0] || req.file || null;
+            const thumbnailFile = req.files?.thumbnail?.[0] || null;
+
             const postPayload = {
                 ...body,
                 userId: req.user._id,
@@ -73,8 +92,10 @@ router.post(
                 isShort: body.isShort === "true" || body.isShort === true || String(body.postType || "").toUpperCase() === "SHORT",
                 contentText: body.contentText || body.description || body.content || body.title || "",
                 mediaUrl: body.mediaUrl || body.videoUrl || null,
+                thumbnailUrl: body.thumbnailUrl || null,
                 tags: parsedTags,
-                ...(req.file?.buffer ? { videoBuffer: req.file.buffer, contentType: req.file.mimetype } : {}),
+                ...(videoFile?.buffer ? { videoBuffer: videoFile.buffer, contentType: videoFile.mimetype } : {}),
+                ...(thumbnailFile?.buffer ? { thumbnailBuffer: thumbnailFile.buffer, thumbnailContentType: thumbnailFile.mimetype } : {}),
             };
 
             const result = await publishPost(postPayload);
