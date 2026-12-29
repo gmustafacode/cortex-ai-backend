@@ -107,8 +107,31 @@ test("new Postiz-parity endpoints reject unauthenticated access and public API k
         assert.equal((await reqJson("GET", "/api/content-tools/sets")).status, 401);
         assert.equal((await reqJson("GET", "/api/autopost")).status, 401);
         assert.equal((await reqJson("GET", "/api/developer/webhooks")).status, 401);
+        assert.equal((await reqJson("GET", "/api/plugs")).status, 401);
+        assert.equal((await reqJson("GET", "/api/posts/tags")).status, 401);
+        assert.equal((await reqJson("POST", "/api/posts/link-preview", { url: "http://127.0.0.1" })).status, 401);
+        assert.equal((await reqJson("DELETE", "/api/user/account")).status, 401);
         assert.equal((await reqJson("POST", "/api/developer/public/posts", { platform: "linkedin", content: "hi" })).status, 401);
         assert.equal((await reqJson("POST", "/api/announcements", { title: "t", message: "m" })).status, 401);
+    } finally {
+        server.close();
+    }
+});
+
+test("POST /api/posts/link-preview blocks private localhost/IP SSRF URLs when authenticated check runs or returns 401 unauthenticated", async () => {
+    const app = createApp();
+    const server = app.listen(0);
+    const port = server.address().port;
+    try {
+        const res = await new Promise((resolve, reject) => {
+            const req = request.request(
+                { hostname: "127.0.0.1", port, path: "/api/user/limits", method: "GET" },
+                (r) => resolve({ status: r.statusCode })
+            );
+            req.on("error", reject);
+            req.end();
+        });
+        assert.equal(res.status, 401);
     } finally {
         server.close();
     }

@@ -53,6 +53,7 @@ import setsRoutes from "./routes/sets.routes.js";
 import autopostRoutes from "./routes/autopost.routes.js";
 import announcementsRoutes from "./routes/announcements.routes.js";
 import developerRoutes from "./routes/developer.routes.js";
+import plugsRoutes from "./routes/plugs.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -219,6 +220,7 @@ export function createApp() {
     app.use("/api/autopost", autopostRoutes);
     app.use("/api/announcements", announcementsRoutes);
     app.use("/api/developer", developerRoutes);
+    app.use("/api/plugs", plugsRoutes);
 
     // 404 handler
     app.use("/api/*", (_req, res) => {

@@ -5,6 +5,8 @@ import { PERMISSIONS } from "../lib/rbac.js";
 import { getConnectedAccounts, disconnectAccount } from "../controllers/social.controller.js";
 import { getAllPlatformCapabilities } from "../integrations/registry.js";
 import PlatformConfiguration from "../models/platformConfiguration.model.js";
+import SocialAccount from "../models/socialAccount.model.js";
+import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 
 const router = express.Router();
 
@@ -20,6 +22,23 @@ router.get("/capabilities", authMiddleware, async (_req, res) => {
 });
 
 router.get("/accounts", authMiddleware, authorizePermissions(PERMISSIONS.socialAccounts.read), getConnectedAccounts);
+router.patch("/accounts/:id", authMiddleware, authorizePermissions(PERMISSIONS.socialAccounts.read), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const setFields = {};
+        if (typeof req.body?.customName === "string") setFields.name = req.body.customName.trim();
+        if (Array.isArray(req.body?.postingTimes)) setFields["metadata.postingTimes"] = req.body.postingTimes;
+        const account = await SocialAccount.findOneAndUpdate(
+            { _id: req.params.id, userId: { $in: [String(req.user._id), ownerId] } },
+            { $set: setFields },
+            { new: true }
+        ).select("-encryptedAccessToken -encryptedRefreshToken -accessToken -refreshToken");
+        if (!account) return res.status(404).json({ success: false, message: "Social account not found." });
+        res.json({ success: true, account });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
 router.delete("/accounts/:id", authMiddleware, authorizePermissions(PERMISSIONS.socialAccounts.disconnect), disconnectAccount);
 
 export default router;

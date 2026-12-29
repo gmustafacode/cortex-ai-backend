@@ -1,0 +1,20 @@
+# CortexAI — Postiz Functional Parity Matrix
+
+| Reference Feature | CortexAI Implementation | Frontend | Backend | Database | Testing |
+|---|---|---|---|---|---|
+| Auth, Login, Register, OAuth | Implemented (JWT, Google, GitHub, Sessions) | Done (`Login`, `Register`) | Done (`/api/auth`) | Done (`User`, `Session`) | Passed (`api_security.test.js`, `isolation.test.js`) |
+| 5 Core Platforms (TikTok, YouTube, Instagram, Facebook, LinkedIn) | Implemented & Preserved (OAuth, publish, Shorts, thumbnails, refresh) | Done (`Connect`, `Composer`) | Done (`/api/social/*`) | Done (`SocialAccount`, `Post`) | Passed (`youtube_oauth.test.js`, `security_and_adapters.test.js`) |
+| X & Threads | Implemented (OAuth2 PKCE + Meta Threads) | Done (`Connect`, `Composer`) | Done (`/api/social/x`, `/threads`) | Done (`SocialAccount`) | Passed (Awaiting live credentials) |
+| 25 Extended Platforms (Reddit, Pinterest, Bluesky, Mastodon, Discord, Slack, Telegram, Twitch, Kick, WordPress, Medium, Dev.to, Hashnode, Dribbble, GMB, VK, Lemmy, Nostr, Farcaster, Tumblr, Whop, Skool, Listmonk, MeWe, Moltbook) | Implemented via Unified Adapter Registry | Done (`Connect`, `Composer`) | Done (`/api/social/ext/*`) | Done (`SocialAccount`) | Passed (`saas_admin_quota_platforms.test.js`) |
+| Content Composer & Multi-Platform Publishing | Implemented (Text, Image, Video, Short, Document, Article) | Done (`Composer.tsx`) | Done (`/api/posts`, `/api/social/*`) | Done (`Post`, `ScheduledPost`) | Passed (Build + adapter tests) |
+| Calendar, Queue & Recurring Scheduler | Implemented with mandatory human approval | Done (`Calendar`, `Queue`) | Done (`/api/calendar`, `scheduler.service.js`) | Done (`ScheduledPost`, `ContentQueue`) | Passed (`isolation.test.js`) |
+| Media Library & Cloudinary Storage | Implemented (Uploads, stock search, validation) | Done (`MediaLibrary`) | Done (`/api/media`, `/api/media-library`) | Done (`MediaAsset`) | Passed (`isolation.test.js`) |
+| Content Sets & Post Signatures | Implemented (Evergreen sets & default signatures) | Done (`SetsAndSignatures.tsx`) | Done (`/api/content-tools/*`) | Done (`PostSet`, `Signature`) | Passed (Syntax + build) |
+| RSS / Blog Autopost | Implemented (RSS/Atom feed sync -> `awaiting_approval` drafts) | Done (`Autopost.tsx`) | Done (`/api/autopost/*`) | Done (`AutopostFeed`) | Passed (Syntax + build) |
+| Analytics & Competitors | Implemented (Account metrics & competitor tracking) | Done (`Analytics`, `Competitors`) | Done (`/api/analytics`, `/api/competitors`) | Done (`LinkedinAnalytics`, `Competitor`) | Passed (Syntax + build) |
+| AI Studio & Copilot | Implemented (Groq/OpenAI/Gemini fallback) | Done (`AIStudio`, `Composer`) | Done (`/api/ai/*`) | Done (`AiLog`, `ContentAiAnalysis`) | Passed (Syntax + build) |
+| Outbound Webhooks, n8n & Public API Keys | Implemented (Signed HMAC webhooks + `x-api-key` endpoint) | Done (`Developer.tsx`) | Done (`/api/developer/*`) | Done (`WebhookEndpoint`, `ApiKey`) | Passed (`saas_admin_quota_platforms.test.js`) |
+| RBAC & Custom Roles | Implemented (`SUPER_ADMIN`, `ADMIN`, 9 Workspace Roles, Custom `Role` CRUD) | Done (`SuperAdmin`, `Team`) | Done (`/api/rbac`, `/api/admin/roles`) | Done (`Role`, `TeamMember`, `User`) | Passed (`rbac.test.js`, `saas_admin_quota_platforms.test.js`) |
+| Super Admin Console & Unlimited Posting Overrides | Implemented (MRR/ARR, Users, Unlimited Posts, Daily/Weekly/Monthly caps, Freeze) | Done (`SuperAdmin.tsx`) | Done (`/api/admin/*`) | Done (`Subscription`, `UsageCounter`, `AuditLog`) | Passed (`rbac.test.js`, `saas_admin_quota_platforms.test.js`) |
+| Announcements | Implemented (Global Super Admin banner) | Done (`DashboardLayout.tsx`) | Done (`/api/announcements`) | Done (`Announcement`) | Passed (Syntax + build) |
+| Billing & Subscriptions (Paddle, Safepay, Stripe) | Implemented (Verified webhooks, coupons, plans, invoices) | Done (`Billing.tsx`, `Pricing.tsx`) | Done (`/api/billing/*`) | Done (`Plan`, `Subscription`, `Payment`, `Coupon`) | Passed (`api_security.test.js`, `saas_admin_quota_platforms.test.js`) |

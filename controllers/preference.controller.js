@@ -1,7 +1,8 @@
 import Preference from "../models/preference.model.js";
+import { getAllPlatformCapabilities } from "../integrations/registry.js";
 
 const VALID_MODES = new Set(["Manual", "Semi-Auto", "Full Auto"]);
-const VALID_PLATFORMS = new Set(["linkedin", "facebook", "instagram", "x"]);
+const getValidPlatforms = () => new Set(getAllPlatformCapabilities().map((p) => p.platform));
 
 function validateAutomationPayload(body) {
     const mode = body.automationLevel;
@@ -41,7 +42,8 @@ function validateAutomationPayload(body) {
         }
     }
 
-    if (body.preferredPlatforms && body.preferredPlatforms.some((platform) => !VALID_PLATFORMS.has(platform))) {
+    const validPlatforms = getValidPlatforms();
+    if (body.preferredPlatforms && body.preferredPlatforms.some((platform) => !validPlatforms.has(String(platform).toLowerCase()))) {
         throw new Error("Unsupported platform selected");
     }
 }

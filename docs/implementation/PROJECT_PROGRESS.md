@@ -1,0 +1,18 @@
+# Cortex AI — Project Progress Log
+
+Last Updated: 2026-12-28
+
+## Completed Batches
+- **Stage 1 Audit**: Extracted `cortexai.zip` (477 files) into `_source_extract/` (preserved untouched read-only backup). Full architecture, duplicate, security, and dependency audit delivered.
+- **Batch 1 (Phases 1–2)**: Consolidated clean repo at `cortex-ai/{backend,apps/web,apps/mobile}` (backend: 129 -> 141+ JS files, web: 49+, mobile: 76). Removed `controllers/.git`, Next.js/Prisma/Inngest TS orphans, Prisma mock `lib/db.js`, `check-admin.js`, unused Python `ai-service/`, `dist/`, `.expo/dev/logs/`, and `.env` files. Standardized names to **Cortex AI**. Added root `package.json`, `.gitignore`, and `.env.example` templates.
+- **Batch 2 (Phases 3–7 & 25)**: Added `config/env.js`, hardened `utils/encryption.js` (no fallback key), `middleware/security.js` (security headers, mongo sanitize, rate limiting, `ApiError`), `middleware/auth.js` (session revocation). Fixed P0 cross-tenant RBAC leak (`PLATFORM_ROLES = ["SUPER_ADMIN"]` only; unknown roles fail closed with `403`). Fixed `team.controller.js` (`ROLES.VIEWER` & invalid `$unset`). Added 14 new Mongoose models (`Workspace`, `Business`, `MediaAsset`, `OAuthState`, `Session`, `AuthToken`, `AuditLog`, `Notification`, `CommentThread`, `ContentTemplate`, `Campaign`, `Subscription`, `UsageCounter`, `GlobalSetting`). Added `audit`, `notification`, `quota` (atomic `$inc`), `oauthState` (TTL), and `mail` services.
+- **Batch 3 (Phases 8–23, 26–29)**: Built common adapter contract + registry + real YouTube, TikTok, Threads adapters & OAuth routes. Secured LinkedIn, Facebook, X, Instagram OAuth (no `req.app.locals`, no JWT-in-state, no `TEMP_USER_ID`, encrypted FB page tokens, 50 MB + MIME filter on uploads). Upgraded `posting.service.js` (7 platforms, freeze check, IG video/reel/carousel polling, typed `AdapterError`) and `scheduler.service.js` (mandatory human approval, exponential backoff, `needs_action`, recurrence, `postId` sync, post-DB startup). Added `aiProvider.service.js` (Groq/OpenAI/Gemini fallback) and route modules: `workspace`, `business`, `mediaLibrary`, `template`, `campaign`, `inbox`, `notification`, `billing` (HMAC webhook), `admin` (Super Admin console + 7-platform freeze).
+- **Batch 4 (Phase 30)**: Fixed `apps/web/src/lib/api.ts`, `vite.config.ts`, `Connect.tsx` (env URL + 7 platforms), `auth.tsx`, `index.html`, `DashboardLayout.tsx`, `App.tsx`. Added 8 real-API Web pages: `AIStudio`, `BusinessProfile`, `MediaLibrary`, `Campaigns`, `Inbox`, `Billing`, `Team`, `SuperAdmin`. Fixed mobile `permissions.ts` drift, `api.ts` URL default, `SettingsScreen.tsx` OAuth linking, and `LoginScreen.tsx` Forgot Password.
+- **Batch 5 (Phases 24 & 31)**: Rewrote `backend/tests/rbac.test.js`, `isolation.test.js`, added `security_and_adapters.test.js`. Added Dockerfiles, `docker-compose.yml`, `.github/workflows/ci.yml`, `README.md`, and `MASTER_31_PHASE_ROADMAP.md`.
+
+## External Verification Still Required (in user's target environment)
+1. Run `npm install` in `backend/`, `apps/web/`, and `apps/mobile/` (not bundled in ZIP and sandbox has no internet).
+2. Configure real `backend/.env` (`MONGO_URI`, `JWT_SECRET`, `ENCRYPTION_KEY`, AI keys, Cloudinary, Stripe, social OAuth apps).
+3. Run `npm test` (including `security_and_adapters.test.js`), `apps/web` `npm run build`, and `apps/mobile` `npm run typecheck`.
+4. Verify live OAuth & publishing against real sandbox/production accounts for all 7 platforms.
+5. Wire an external AI image/video generation provider & transcoding worker (Phases 22/28) and Stripe price IDs (Phases 20/29).
