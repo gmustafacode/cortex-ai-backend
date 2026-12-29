@@ -5,7 +5,8 @@ import LinkedInAnalytics from "../../models/linkedinAnalytics.model.js";
 import { getLinkedInAccount } from "./helpers.js";
 
 
-const LINKEDIN_VERSION = process.env.LINKEDIN_VERSION || "202611";
+import { getLinkedInVersion } from "./helpers.js";
+const LINKEDIN_VERSION = getLinkedInVersion();
 
 const HEADERS = (token) => ({
     Authorization: `Bearer ${token}`,

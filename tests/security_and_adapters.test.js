@@ -5,6 +5,7 @@ import test from "node:test";
 import { encrypt, decrypt, isEncrypted, hashToken, safeEqual } from "../utils/encryption.js";
 import { classifyProviderError, AdapterError, resolveAccountAccessToken, resolveAccountRefreshToken } from "../integrations/adapter.interface.js";
 import { getAllPlatformCapabilities, getAdapter } from "../integrations/registry.js";
+import { getLinkedInVersion } from "../controllers/linkedin/helpers.js";
 
 test("encrypt/decrypt round-trip uses AES-256-GCM and rejects missing key", () => {
     delete process.env.ENCRYPTION_KEY;
@@ -82,5 +83,22 @@ test("LinkedIn, Facebook, Instagram, and X helpers do not send raw null account.
     ]) {
         const src = fs.readFileSync(path.join(root, rel), "utf8");
         assert.match(src, /resolveAccountAccessToken/, `${rel} must decrypt via resolveAccountAccessToken`);
+    }
+});
+
+test("getLinkedInVersion upgrades sunset 202501 to active version 202611", () => {
+    const prev = process.env.LINKEDIN_VERSION;
+    try {
+        process.env.LINKEDIN_VERSION = "202501";
+        assert.equal(getLinkedInVersion(), "202611");
+        process.env.LINKEDIN_VERSION = "20250101";
+        assert.equal(getLinkedInVersion(), "202611");
+        process.env.LINKEDIN_VERSION = "202611";
+        assert.equal(getLinkedInVersion(), "202611");
+        delete process.env.LINKEDIN_VERSION;
+        assert.equal(getLinkedInVersion(), "202611");
+    } finally {
+        if (prev === undefined) delete process.env.LINKEDIN_VERSION;
+        else process.env.LINKEDIN_VERSION = prev;
     }
 });

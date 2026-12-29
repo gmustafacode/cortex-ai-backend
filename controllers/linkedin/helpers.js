@@ -6,6 +6,25 @@ import User from "../../models/user.model.js";
 import { encrypt } from "../../utils/encryption.js";
 import { resolveAccountAccessToken, resolveAccountRefreshToken } from "../../integrations/adapter.interface.js";
 
+const DEFAULT_LINKEDIN_VERSION = "202611";
+const MIN_ACTIVE_LINKEDIN_VERSION = 202601;
+
+/**
+ * Returns an active LinkedIn REST API version (YYYYMM).
+ * Guards against sunset versions (e.g. 202501) left in hosting env vars.
+ */
+export function getLinkedInVersion() {
+    const raw = (process.env.LINKEDIN_VERSION || "").trim().replace(/^["']|["']$/g, "");
+    const yyyymm = raw.slice(0, 6);
+    if (/^\d{6}$/.test(yyyymm) && Number(yyyymm) >= MIN_ACTIVE_LINKEDIN_VERSION) {
+        return yyyymm;
+    }
+    if (raw) {
+        console.warn(`[LinkedIn] Ignoring sunset/invalid LINKEDIN_VERSION="${raw}"; using "${DEFAULT_LINKEDIN_VERSION}".`);
+    }
+    return DEFAULT_LINKEDIN_VERSION;
+}
+
 /**
  * In-memory lock to prevent race conditions during token refresh.
  * Key: userId, Value: Promise that resolves when refresh is complete.
@@ -158,7 +177,7 @@ export async function getLinkedInAccount(reqOrUserId) {
         userId,
         author,
         accessToken,
-        version: process.env.LINKEDIN_VERSION || "202611"
+        version: getLinkedInVersion()
     };
 }
 

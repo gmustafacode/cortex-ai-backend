@@ -1,5 +1,5 @@
 import axios from "axios";
-import { getLinkedInAccount, recordPublishedPost, withTokenRefresh } from "./helpers.js";
+import { getLinkedInAccount, getLinkedInVersion, recordPublishedPost, withTokenRefresh } from "./helpers.js";
 
 /**
  * Core function to upload and publish video to LinkedIn
@@ -13,7 +13,7 @@ export const publishLinkedInVideo = async ({
     buffer,
     size
 }) => {
-    const LINKEDIN_VERSION = version || process.env.LINKEDIN_VERSION || "202611";
+    const LINKEDIN_VERSION = version || getLinkedInVersion();
 
     // 1. Initialize
     const initializeResponse = await axios.post(

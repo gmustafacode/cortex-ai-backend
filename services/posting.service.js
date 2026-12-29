@@ -2,6 +2,7 @@ import axios from "axios";
 import SocialAccount from "../models/socialAccount.model.js";
 import { decrypt, isEncrypted } from "../utils/encryption.js";
 import { publishLinkedInVideo } from "../controllers/linkedin/videoPost.controller.js";
+import { getLinkedInVersion } from "../controllers/linkedin/helpers.js";
 import { isPlatformActive } from "../middleware/platformAccess.js";
 import { getAdapter } from "../integrations/registry.js";
 import {
@@ -99,7 +100,7 @@ const publishToLinkedIn = async (account, post, accessToken) => {
         const personUrn = account.platformUserId.startsWith("urn:li:")
             ? account.platformUserId
             : `urn:li:person:${account.platformUserId}`;
-        const version = process.env.LINKEDIN_VERSION || "202501";
+        const version = getLinkedInVersion();
         const mediaUrl = post.mediaUrl || post.mediaUrls?.[0];
         const postType = String(post.postType || "TEXT").toUpperCase();
 
