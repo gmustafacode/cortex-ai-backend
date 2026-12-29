@@ -5,7 +5,7 @@ const workspaceSchema = new mongoose.Schema(
         ownerId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
         name: { type: String, required: true, trim: true },
         slug: { type: String, trim: true, lowercase: true, default: null },
-        plan: { type: String, enum: ["free", "pro", "agency", "enterprise"], default: "free" },
+        plan: { type: String, enum: ["free", "starter", "pro", "business", "agency", "enterprise"], default: "free" },
         timezone: { type: String, default: "UTC" },
         settings: {
             requireApprovalForAI: { type: Boolean, default: true },

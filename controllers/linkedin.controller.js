@@ -6,6 +6,7 @@ import { createOAuthState, consumeOAuthState } from "../services/oauthState.serv
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
 import { getLinkedInAccount, withTokenRefresh } from "./linkedin/helpers.js";
+import { assertConnectAllowed } from "../middleware/platformAccess.js";
 
 const getRedirectUri = () => process.env.LINKEDIN_REDIRECT_URI || `${envConfig.backendUrl}/api/social/linkedin/callback`;
 
@@ -25,6 +26,7 @@ export const connectLinkedIn = async (req, res) => {
             }
         }
         if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+        if (!(await assertConnectAllowed({ req, res, platform: "linkedin", userId }))) return;
 
         // Opaque single-use CSRF state stored in MongoDB — never leaks JWT in URLs
         const state = await createOAuthState({

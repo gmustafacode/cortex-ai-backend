@@ -5,6 +5,7 @@ import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState, generatePKCE } from "../services/oauthState.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
+import { assertConnectAllowed } from "../middleware/platformAccess.js";
 
 const getCallbackUrl = () => process.env.X_CALLBACK_URL || `${envConfig.backendUrl}/api/social/x/callback`;
 
@@ -25,6 +26,7 @@ export const connectX = async (req, res) => {
             }
         }
         if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+        if (!(await assertConnectAllowed({ req, res, platform: "x", userId }))) return;
 
         const { codeVerifier, codeChallenge } = generatePKCE();
         const redirectUri = getCallbackUrl();

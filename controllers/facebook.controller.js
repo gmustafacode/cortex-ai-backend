@@ -5,6 +5,7 @@ import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState } from "../services/oauthState.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
+import { assertConnectAllowed } from "../middleware/platformAccess.js";
 
 const GRAPH_API_VERSION = process.env.FACEBOOK_API_VERSION || "v22.0";
 const GRAPH_URL = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
@@ -27,6 +28,7 @@ export const connectFacebook = async (req, res) => {
             }
         }
         if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+        if (!(await assertConnectAllowed({ req, res, platform: "facebook", userId }))) return;
 
         const redirectUri = getRedirectUri();
         const state = await createOAuthState({

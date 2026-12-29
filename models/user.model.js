@@ -26,13 +26,18 @@ const userSchema = new mongoose.Schema({
         owner: { type: String, default: null },   // user id that created the workspace
         name: { type: String, default: null },
     },
-    // Account status: "active" | "suspended" | "blocked"
+    // Account status: "active" | "suspended" | "blocked" + active toggle & brute-force lock
     status: { type: String, enum: ["active", "suspended", "blocked"], default: "active" },
+    isActive: { type: Boolean, default: true },
+    deactivatedAt: { type: Date, default: null },
     isBlocked: { type: Boolean, default: false },
     blockedReason: { type: String, default: null },
     blockedAt: { type: Date, default: null },
     suspendedAt: { type: Date, default: null },
     lastLoginAt: { type: Date, default: null },
+    lastSuperAdminLoginAt: { type: Date, default: null },
+    failedLoginAttempts: { type: Number, default: 0 },
+    lockUntil: { type: Date, default: null },
     // Granular workspace role & custom role support (does not weaken ROLES)
     workspaceRole: { type: String, default: "ORG_OWNER" },
     customRoleId: { type: mongoose.Schema.Types.ObjectId, ref: "Role", default: null },

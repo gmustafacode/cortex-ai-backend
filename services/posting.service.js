@@ -1,9 +1,10 @@
 import axios from "axios";
 import SocialAccount from "../models/socialAccount.model.js";
+import User from "../models/user.model.js";
 import { decrypt, isEncrypted } from "../utils/encryption.js";
 import { publishLinkedInVideo } from "../controllers/linkedin/videoPost.controller.js";
 import { getLinkedInVersion } from "../controllers/linkedin/helpers.js";
-import { isPlatformActive } from "../middleware/platformAccess.js";
+import { checkPlatformPublishAccess, isPlatformActive } from "../middleware/platformAccess.js";
 import { getAdapter } from "../integrations/registry.js";
 import PublishingLog from "../models/publishingLog.model.js";
 import { isPlatformAllowedForWorkspace } from "./quota.service.js";
@@ -15,28 +16,41 @@ import {
 
 /**
  * Unified publishing dispatcher for all Cortex AI platforms (core 7 + 25 extended).
- * Enforces global platform freeze (MAINTENANCE), workspace platform restrictions,
+ * Enforces global platform freeze/deactivation, plan gating, workspace platform restrictions,
  * and records PublishingLog entries.
  */
 export const publishPost = async (post) => {
     const startedAt = Date.now();
     const platform = String(post.platform || "linkedin").toLowerCase();
+    const userDoc = post.userId
+        ? await User.findById(post.userId).select("role disabledPlatforms allowedPlatforms workspaceOwnerId").lean().catch(() => null)
+        : null;
+    const workspaceOwnerId = String(post.workspaceOwnerId || userDoc?.workspaceOwnerId || post.userId || "unknown");
 
-    if (!(await isPlatformActive(platform))) {
+    const active = await isPlatformActive(platform);
+    const accessCheck = await checkPlatformPublishAccess({
+        platform,
+        user: userDoc,
+        workspaceOwnerId: workspaceOwnerId === "unknown" ? null : workspaceOwnerId,
+        bypassSuperAdmin: false,
+    });
+
+    if (!active || !accessCheck.allowed) {
         await PublishingLog.create({
-            workspaceOwnerId: String(post.workspaceOwnerId || post.userId || "unknown"),
+            workspaceOwnerId,
             userId: String(post.userId || "unknown"),
             postId: post._id ? String(post._id) : null,
             platform,
             status: "skipped_frozen",
-            errorCode: "PLATFORM_MAINTENANCE",
-            errorMessage: `${platform} is temporarily frozen by administrator.`,
+            errorCode: accessCheck.code || "PLATFORM_MAINTENANCE",
+            errorMessage: accessCheck.message,
         }).catch(() => {});
-        throw new AdapterError(`PLATFORM_MAINTENANCE: ${platform} is temporarily frozen by administrator.`, {
-            code: "PLATFORM_MAINTENANCE",
-            status: 503,
+        throw new AdapterError(accessCheck.message, {
+            code: accessCheck.code || "PLATFORM_MAINTENANCE",
+            status: accessCheck.status || 503,
             retryable: false,
-            needsAction: false,
+            needsAction: accessCheck.policy?.scheduledPolicy === "block",
+            policy: accessCheck.policy?.scheduledPolicy || "pause",
         });
     }
 

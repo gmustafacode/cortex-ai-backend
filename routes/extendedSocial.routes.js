@@ -1,7 +1,7 @@
 import express from "express";
 import authMiddleware from "../middleware/auth.js";
 import { authorizePermissions } from "../middleware/rbac.js";
-import { verifyPlatformAccess } from "../middleware/platformAccess.js";
+import { verifyPlatformAccess, assertConnectAllowed } from "../middleware/platformAccess.js";
 import { PERMISSIONS, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { EXTENDED_ADAPTER_MAP } from "../integrations/extended.adapters.js";
 import { createOAuthState, consumeOAuthState } from "../services/oauthState.service.js";
@@ -34,6 +34,7 @@ router.get("/:platform/connect", async (req, res) => {
             userId = decoded.id || decoded._id || decoded.userId;
         }
         if (!userId) return res.status(401).json({ success: false, message: "Authentication required." });
+        if (!(await assertConnectAllowed({ req, res, platform: adapter.platform, userId }))) return;
         if (adapter.authType !== "oauth2") {
             return res.status(400).json({
                 success: false,
@@ -118,6 +119,7 @@ router.get("/:platform/status", authorizePermissions(PERMISSIONS.socialAccounts.
 router.post("/:platform/connect-credentials", authorizePermissions(PERMISSIONS.socialAccounts.connect), async (req, res) => {
     const adapter = resolveExtAdapter(req, res);
     if (!adapter) return;
+    if (!(await assertConnectAllowed({ req, res, platform: adapter.platform, userId: req.user._id }))) return;
     try {
         const result = await adapter.connectWithCredentials(req.body || {});
         const account = await SocialAccount.findOneAndUpdate(

@@ -13,11 +13,20 @@ const router = express.Router();
 router.get("/capabilities", authMiddleware, async (_req, res) => {
     const configs = await PlatformConfiguration.find({}).lean().catch(() => []);
     const statusMap = new Map(configs.map((c) => [c.platform, c]));
-    const platforms = getAllPlatformCapabilities().map((p) => ({
-        ...p,
-        operationalStatus: statusMap.get(p.platform)?.status || "ACTIVE",
-        maintenanceMessage: statusMap.get(p.platform)?.maintenanceMessage || null,
-    }));
+    const platforms = getAllPlatformCapabilities().map((p) => {
+        const cfg = statusMap.get(p.platform);
+        const isEnabled = cfg ? cfg.isEnabled !== false : true;
+        const operationalStatus = cfg?.status || "ACTIVE";
+        return {
+            ...p,
+            operationalStatus,
+            isEnabled,
+            allowNewConnections: isEnabled && operationalStatus !== "MAINTENANCE" && (cfg ? cfg.allowNewConnections !== false : true),
+            allowPublishing: isEnabled && operationalStatus !== "MAINTENANCE" && (cfg ? cfg.allowPublishing !== false : true),
+            allowedPlans: cfg?.allowedPlans || [],
+            maintenanceMessage: cfg?.maintenanceMessage || cfg?.pausedReason || null,
+        };
+    });
     res.json({ success: true, platforms });
 });
 

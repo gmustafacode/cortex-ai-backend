@@ -5,6 +5,7 @@ import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState } from "../services/oauthState.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
+import { assertConnectAllowed } from "../middleware/platformAccess.js";
 
 const AUTH_URL = "https://www.instagram.com/oauth/authorize";
 const SHORT_TOKEN_URL = "https://api.instagram.com/oauth/access_token";
@@ -46,6 +47,7 @@ export const connectInstagram = async (req, res) => {
             }
         }
         if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+        if (!(await assertConnectAllowed({ req, res, platform: "instagram", userId }))) return;
 
         const state = await createOAuthState({
             provider: "instagram",

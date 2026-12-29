@@ -54,6 +54,8 @@ import autopostRoutes from "./routes/autopost.routes.js";
 import announcementsRoutes from "./routes/announcements.routes.js";
 import developerRoutes from "./routes/developer.routes.js";
 import plugsRoutes from "./routes/plugs.routes.js";
+import channelRulesRoutes from "./routes/channelRules.routes.js";
+import superAdminAuthRoutes from "./routes/superAdminAuth.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -206,6 +208,9 @@ export function createApp() {
     app.use("/api/platform", platformRoutes);
     app.use("/api/admin/platforms", platformRoutes);
     app.use("/api/admin", adminRoutes);
+    app.use("/api/super-admin/auth", superAdminAuthRoutes);
+    app.use("/api/super-admin/platforms", platformRoutes);
+    app.use("/api/super-admin", adminRoutes);
 
     // 7 Social Platform Adapter Routes
     app.use("/api/social/linkedin", linkedinRoutes);
@@ -221,6 +226,7 @@ export function createApp() {
     app.use("/api/announcements", announcementsRoutes);
     app.use("/api/developer", developerRoutes);
     app.use("/api/plugs", plugsRoutes);
+    app.use("/api/channel-rules", channelRulesRoutes);
 
     // 404 handler
     app.use("/api/*", (_req, res) => {

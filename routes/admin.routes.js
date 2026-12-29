@@ -224,20 +224,43 @@ router.patch("/users/:id", async (req, res) => {
 
 router.patch("/users/:id/status", async (req, res) => {
     try {
-        const { status, reason } = req.body;
-        if (!["active", "suspended", "blocked"].includes(status)) {
-            return res.status(400).json({ success: false, message: "status must be active, suspended, or blocked." });
+        const { status: rawStatus, isActive: rawIsActive, reason } = req.body || {};
+        let targetStatus = rawStatus;
+        if (targetStatus === undefined && typeof rawIsActive === "boolean") {
+            targetStatus = rawIsActive ? "active" : "deactivated";
         }
+        if (!["active", "suspended", "blocked", "deactivated", "inactive"].includes(targetStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: "status must be active, suspended, blocked, or deactivated.",
+            });
+        }
+
+        const isDeactivated = targetStatus === "deactivated" || targetStatus === "inactive";
+        const dbStatus = isDeactivated ? "suspended" : targetStatus;
         const update = {
-            status,
-            isBlocked: status === "blocked",
-            blockedReason: status === "blocked" ? (reason || "Blocked by administrator") : null,
-            blockedAt: status === "blocked" ? new Date() : null,
-            suspendedAt: status === "suspended" ? new Date() : null,
+            status: dbStatus,
+            isActive: dbStatus === "active",
+            isBlocked: dbStatus === "blocked",
+            blockedReason:
+                dbStatus === "blocked"
+                    ? reason || "Blocked by administrator"
+                    : isDeactivated
+                        ? reason || "Deactivated by administrator"
+                        : null,
+            blockedAt: dbStatus === "blocked" ? new Date() : null,
+            suspendedAt: dbStatus === "suspended" ? new Date() : null,
+            deactivatedAt: isDeactivated ? new Date() : null,
         };
         const user = await User.findByIdAndUpdate(req.params.id, { $set: update }, { new: true }).select("-password");
         if (!user) return res.status(404).json({ success: false, message: "User not found." });
-        await logAudit({ req, action: `admin.user_${status}`, resourceType: "user", resourceId: user._id, metadata: { reason } });
+        await logAudit({
+            req,
+            action: `admin.user_${isDeactivated ? "deactivated" : dbStatus}`,
+            resourceType: "user",
+            resourceId: user._id,
+            metadata: { reason, isActive: update.isActive },
+        });
         res.json({ success: true, user });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -559,6 +582,59 @@ router.put("/settings/:key", async (req, res) => {
         );
         await logAudit({ req, action: "admin.setting_update", resourceType: "global_setting", resourceId: req.params.key });
         res.json({ success: true, setting });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.get("/queue-health", async (_req, res) => {
+    try {
+        const [scheduled, pending, processing, published, failed, needsAction, recentFailures] = await Promise.all([
+            ScheduledPost.countDocuments({ status: "scheduled" }),
+            ScheduledPost.countDocuments({ status: "pending" }),
+            ScheduledPost.countDocuments({ status: "processing" }),
+            ScheduledPost.countDocuments({ status: "published" }),
+            ScheduledPost.countDocuments({ status: "failed" }),
+            ScheduledPost.countDocuments({ status: "needs_action" }),
+            ScheduledPost.find({ status: { $in: ["failed", "needs_action", "pending"] }, lastError: { $ne: null } })
+                .sort({ updatedAt: -1 })
+                .limit(20)
+                .select("platform status lastError scheduledAt updatedAt retryCount")
+                .lean(),
+        ]);
+        res.json({
+            success: true,
+            queue: { scheduled, pending, processing, published, failed, needsAction },
+            recentFailures,
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.patch("/workspaces/:id/owner", async (req, res) => {
+    try {
+        const newOwnerId = String(req.body?.ownerId || "").trim();
+        if (!newOwnerId) return res.status(400).json({ success: false, message: "ownerId is required." });
+        const owner = await User.findById(newOwnerId).select("_id name email");
+        if (!owner) return res.status(404).json({ success: false, message: "Target owner user not found." });
+        const workspace = await Workspace.findByIdAndUpdate(
+            req.params.id,
+            { $set: { ownerId: owner._id } },
+            { new: true }
+        );
+        if (!workspace) return res.status(404).json({ success: false, message: "Workspace not found." });
+        await User.findByIdAndUpdate(owner._id, {
+            $set: { "workspace.owner": owner._id.toString(), "workspace.name": workspace.name },
+        });
+        await logAudit({
+            req,
+            action: "admin.workspace_owner_transfer",
+            resourceType: "workspace",
+            resourceId: workspace._id,
+            metadata: { newOwnerId: owner._id.toString(), email: owner.email },
+        });
+        res.json({ success: true, workspace });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }

@@ -1,8 +1,10 @@
 import { OAuth2Client } from "google-auth-library";
 import jwt from "jsonwebtoken";
 import User from "../models/user.model.js";
+import Workspace from "../models/workspace.model.js";
+import Subscription from "../models/subscription.model.js";
 import axios from "axios";
-import { ROLES, DEFAULT_ROLE, effectivePermissions } from "../lib/rbac.js";
+import { ROLES, DEFAULT_ROLE, effectivePermissions, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 
 // Attach the user's workspace so every account belongs to exactly one
 // business workspace (the owner created it).
@@ -247,11 +249,40 @@ export const linkAccount = async (req, res) => {
 export const getMe = async (req, res) => {
     try {
         const user = await User.findById(req.userId).select("-password").lean();
-        if (!user) return res.status(404).json({ message: "User not found" });
+        if (!user) return res.status(404).json({ success: false, message: "User not found" });
+        if (user.isActive === false || user.status === "suspended" || user.status === "blocked" || user.isBlocked) {
+            return res.status(403).json({
+                success: false,
+                code: "ACCOUNT_INACTIVE",
+                message: "Your account is inactive, suspended, or blocked.",
+            });
+        }
+        const ownerId = resolveWorkspaceOwnerId(user);
+        const [workspace, subscription] = await Promise.all([
+            Workspace.findOne({ ownerId }).lean().catch(() => null),
+            Subscription.findOne({ workspaceOwnerId: ownerId }).lean().catch(() => null),
+        ]);
+        const hasWorkspace = Boolean(workspace?._id) || Boolean(user.workspace?.owner && user.workspace?.name);
         res.status(200).json({
-            user: buildRbacUser(user),
+            success: true,
+            user: {
+                ...buildRbacUser(user),
+                status: user.status,
+                isActive: user.isActive !== false,
+            },
+            workspace: workspace || null,
+            hasWorkspace,
+            subscription: subscription
+                ? {
+                      plan: subscription.plan,
+                      status: subscription.status,
+                      unlimitedPosts: Boolean(subscription.unlimitedPosts),
+                      unlimitedAi: Boolean(subscription.unlimitedAi),
+                      isComplimentary: Boolean(subscription.isComplimentary),
+                  }
+                : null,
         });
     } catch (error) {
-        res.status(500).json({ message: "Failed to fetch user", error: error.message });
+        res.status(500).json({ success: false, message: "Failed to fetch user", error: error.message });
     }
 };

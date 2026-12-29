@@ -7,6 +7,7 @@ import { getLinkedInAccount, withTokenRefresh } from "./linkedin/helpers.js";
 import { getFacebookAccount, getFacebookPageToken } from "./facebook/helpers.js";
 import { publishPost } from "../services/posting.service.js";
 import { publishLinkedInVideo } from "./linkedin/videoPost.controller.js";
+import { evaluateChannelRules } from "../services/channelRule.service.js";
 
 // ─── Helper: normalize a post doc into a clean frontend shape ─────────────
 const normalizePost = (doc) => ({
@@ -79,16 +80,34 @@ export const createPost = async (req, res) => {
                     if (acc) accountId = acc._id;
                 }
 
+                const ownerKey = String(req.user?.workspaceOwnerId || req.user?.workspace?.owner || req.userId);
+                const ruleEval = await evaluateChannelRules({
+                    workspaceOwnerId: ownerKey,
+                    platform: plt,
+                    socialAccountId: accountId,
+                    contentText: text,
+                });
+                if (ruleEval.dailyCapExceeded) {
+                    return res.status(429).json({
+                        success: false,
+                        code: "CHANNEL_DAILY_CAP_EXCEEDED",
+                        message: ruleEval.dailyCapReason,
+                    });
+                }
+
                 const doc = await ScheduledPost.create({
                     userId: req.userId,
+                    workspaceOwnerId: ownerKey,
                     socialAccountId: accountId,
                     platform: plt,
                     postType: (postType || "text").toUpperCase(),
                     title,
-                    contentText: text,
+                    contentText: ruleEval.contentText || text,
                     mediaUrl,
                     scheduledAt: new Date(resolvedScheduled || Date.now()),
-                    status: "pending",
+                    status: ruleEval.requireApproval ? "awaiting_approval" : "pending",
+                    approvalStatus: ruleEval.requireApproval ? "pending" : "approved",
+                    maxRetries: ruleEval.maxRetries ?? 3,
                 });
                 scheduledDocs.push(doc);
             }

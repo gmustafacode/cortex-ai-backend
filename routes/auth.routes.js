@@ -9,11 +9,12 @@ import {
     listSessions,
 } from "../controllers/auth.controller.js";
 import authMiddleware from "../middleware/auth.js";
+import { loginBruteForceGuard } from "../middleware/loginGuard.js";
 
 const router = express.Router();
 
 router.post("/register", register);
-router.post("/login", login);
+router.post("/login", loginBruteForceGuard, login);
 router.post("/logout", authMiddleware, logout);
 router.post("/forgot-password", forgotPassword);
 router.post("/reset-password", resetPassword);

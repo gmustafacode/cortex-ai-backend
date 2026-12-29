@@ -340,10 +340,25 @@ export const processDuePosts = async () => {
                 link: "/dashboard/queue",
             });
         } catch (err) {
-            if (err?.code === "PLATFORM_MAINTENANCE" || /PLATFORM_MAINTENANCE/i.test(err?.message || "")) {
-                post.status = "pending";
-                post.lastError = `Held: ${err.message}`;
-                post.publishLogs.push({ event: "held_maintenance", detail: err.message });
+            const holdCodes = new Set([
+                "PLATFORM_MAINTENANCE",
+                "PLATFORM_DISABLED",
+                "PLATFORM_PUBLISHING_DISABLED",
+                "PLATFORM_PLAN_RESTRICTED",
+            ]);
+            if (holdCodes.has(err?.code) || /PLATFORM_MAINTENANCE|PLATFORM_DISABLED/i.test(err?.message || "")) {
+                if (err?.policy === "block") {
+                    post.status = "needs_action";
+                    post.lastError = `Blocked: ${err.message}`;
+                    post.publishLogs.push({ event: "blocked_platform_disabled", detail: err.message });
+                } else {
+                    const holdUntil = new Date(Date.now() + 15 * 60 * 1000);
+                    post.status = "pending";
+                    post.nextRetryAt = holdUntil;
+                    post.scheduledAt = holdUntil;
+                    post.lastError = `Held safely while platform is paused: ${err.message}`;
+                    post.publishLogs.push({ event: "held_maintenance", detail: err.message });
+                }
                 await post.save();
                 continue;
             }

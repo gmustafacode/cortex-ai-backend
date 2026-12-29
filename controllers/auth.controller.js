@@ -266,3 +266,125 @@ export const listSessions = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+export const superAdminConfig = (_req, res) => {
+    res.status(200).json({
+        success: true,
+        mfaRequired: Boolean(process.env.SUPER_ADMIN_MFA_CODE && String(process.env.SUPER_ADMIN_MFA_CODE).trim()),
+    });
+};
+
+export const superAdminLogin = async (req, res) => {
+    try {
+        const email = String(req.body?.email || "").trim().toLowerCase();
+        const password = String(req.body?.password || "");
+        const mfaCode = String(req.body?.mfaCode || "").trim();
+
+        if (!email || !password) {
+            return res.status(400).json({ success: false, message: "Email and password are required." });
+        }
+
+        const user = await User.findOne({ email });
+        if (!user || !user.password) {
+            await logAudit({ req, action: "super_admin.login.failed", outcome: "failure", metadata: { email } }).catch(() => {});
+            return res.status(401).json({ success: false, message: "Invalid Super Admin credentials." });
+        }
+
+        if (user.role !== "SUPER_ADMIN") {
+            await logAudit({
+                req,
+                actor: user,
+                action: "super_admin.login.unauthorized_role",
+                outcome: "failure",
+                metadata: { email, role: user.role },
+            }).catch(() => {});
+            return res.status(403).json({
+                success: false,
+                code: "SUPER_ADMIN_REQUIRED",
+                message: "Access denied. Only authorized Super Admin accounts can sign in here.",
+            });
+        }
+
+        if (user.isActive === false || user.status !== "active" || user.isBlocked) {
+            return res.status(403).json({
+                success: false,
+                code: "ACCOUNT_INACTIVE",
+                message: "This Super Admin account is inactive or blocked.",
+            });
+        }
+
+        const isValid = await bcrypt.compare(password, user.password);
+        if (!isValid) {
+            await logAudit({
+                req,
+                actor: user,
+                action: "super_admin.login.failed",
+                outcome: "failure",
+                metadata: { email },
+            }).catch(() => {});
+            return res.status(401).json({ success: false, message: "Invalid Super Admin credentials." });
+        }
+
+        const expectedMfa = process.env.SUPER_ADMIN_MFA_CODE ? String(process.env.SUPER_ADMIN_MFA_CODE).trim() : "";
+        if (expectedMfa) {
+            const suppliedBuf = Buffer.from(mfaCode);
+            const expectedBuf = Buffer.from(expectedMfa);
+            if (!mfaCode || suppliedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(suppliedBuf, expectedBuf)) {
+                await logAudit({
+                    req,
+                    actor: user,
+                    action: "super_admin.login.mfa_failed",
+                    outcome: "failure",
+                    metadata: { email },
+                }).catch(() => {});
+                return res.status(401).json({
+                    success: false,
+                    code: "MFA_REQUIRED",
+                    message: "Valid Super Admin verification code is required.",
+                });
+            }
+        }
+
+        const token = jwt.sign({ id: user._id, role: user.role, superAdminSession: true }, process.env.JWT_SECRET, {
+            expiresIn: "7d",
+        });
+
+        await Session.create({
+            userId: user._id,
+            tokenHash: hashToken(token),
+            userAgent: req.headers["user-agent"] || "super-admin-console",
+            ipAddress: req.ip,
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        }).catch(() => {});
+
+        await User.updateOne(
+            { _id: user._id },
+            { $set: { lastSuperAdminLoginAt: new Date(), lastLoginAt: new Date(), failedLoginAttempts: 0, lockUntil: null } }
+        ).catch(() => {});
+
+        await logAudit({
+            req,
+            actor: user,
+            action: "super_admin.login.success",
+            resourceType: "session",
+            metadata: { email },
+        }).catch(() => {});
+
+        const safeUser = {
+            id: user._id,
+            _id: user._id,
+            name: user.name,
+            email: user.email,
+            role: user.role,
+            workspaceRole: user.workspaceRole || "ORG_OWNER",
+            permissions: effectivePermissions(user),
+            workspace: user.workspace || null,
+            image: user.image,
+        };
+
+        res.status(200).json({ success: true, user: safeUser, token });
+    } catch (error) {
+        console.error("Super Admin Login Error:", error.message);
+        res.status(500).json({ success: false, message: "Super Admin authentication failed." });
+    }
+};

@@ -6,6 +6,7 @@ import { resolveAccountAccessToken } from "../integrations/adapter.interface.js"
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
+import { assertConnectAllowed } from "../middleware/platformAccess.js";
 import jwt from "jsonwebtoken";
 
 /**
@@ -36,6 +37,7 @@ export function buildOAuthHandlers(platform) {
                 }
             }
             if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+            if (!(await assertConnectAllowed({ req, res, platform, userId }))) return;
 
             const pkce = platform === "tiktok" ? generatePKCE() : null;
             const redirectUri = typeof adapter.getRedirectUri === "function" ? adapter.getRedirectUri() : null;
