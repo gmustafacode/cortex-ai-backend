@@ -562,6 +562,25 @@ export const publishPostNow = async (req, res) => {
             }
         }
 
+        // 3. Other Connected Platforms (YouTube, Instagram, X, TikTok, Threads) via unified adapter dispatcher
+        for (const plt of platforms) {
+            const lower = String(plt || "").toLowerCase();
+            if (lower === "linkedin" || lower === "facebook" || lower === "general") continue;
+            try {
+                const resItem = await publishPost({
+                    ...post.toObject(),
+                    platform: lower,
+                    userId: req.userId,
+                });
+                publishedPostIds[lower] = resItem?.id || null;
+                if (!post.platformPostId && resItem?.id) post.platformPostId = resItem.id;
+                successMessages.push(lower.charAt(0).toUpperCase() + lower.slice(1));
+            } catch (pltErr) {
+                console.error(`${lower} publish error in publishPostNow:`, pltErr.message);
+                throw new Error(`${lower} publishing failed: ${pltErr.message}`);
+            }
+        }
+
         post.status = "published";
         post.publishedAt = new Date();
         await post.save();

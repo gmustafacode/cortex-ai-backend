@@ -163,7 +163,9 @@ export function buildOAuthHandlers(platform) {
         try {
             const account = await SocialAccount.findOne({ userId: req.userId, platform, isConnected: true });
             if (!account) return res.status(404).json({ success: false, message: `${adapter.label} account not connected.` });
-            const token = resolveAccountAccessToken(account);
+            const token = typeof adapter.ensureValidAccessToken === "function"
+                ? await adapter.ensureValidAccessToken(account)
+                : resolveAccountAccessToken(account);
             if (!adapter.getAnalytics) return res.json({ success: true, analytics: null, message: "Analytics not supported by this adapter." });
             const analytics = await adapter.getAnalytics({ account, accessToken: token });
             res.json({ success: true, platform, analytics });

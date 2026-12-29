@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import axios from "axios";
 import { youtubeAdapter, getYouTubeOAuthConfig, getYouTubeOAuthDiagnostics, maskClientId } from "../integrations/youtube.adapter.js";
+import { encrypt, decrypt } from "../utils/encryption.js";
 
 const PROD_CLIENT_ID = "991447824013-q4dbdjm3f0bsbqmu3r7296q4rlakll1g.apps.googleusercontent.com";
 const OLD_CLIENT_ID = "613874811834-u389blcp3omv5d08cuvlsqoosnbc12ft.apps.googleusercontent.com";
 const PROD_REDIRECT = "https://www.socialsync.developersphere.dev/api/social/youtube/callback";
 
-function withEnv(vars, fn) {
+async function withEnv(vars, fn) {
     const prev = {};
     for (const k of Object.keys(vars)) {
         prev[k] = process.env[k];
@@ -16,7 +18,7 @@ function withEnv(vars, fn) {
         else process.env[k] = vars[k];
     }
     try {
-        return fn();
+        return await fn();
     } finally {
         for (const k of Object.keys(vars)) {
             if (prev[k] === undefined) delete process.env[k];
@@ -99,5 +101,136 @@ test("old testing YouTube client ID is not hardcoded anywhere in backend source"
     ]) {
         const src = fs.readFileSync(path.join(root, rel), "utf8");
         assert.doesNotMatch(src, /613874811834/, `${rel} must not contain old client ID`);
+    }
+});
+
+test("YouTube ensureValidAccessToken refreshes expired token and persists encrypted token", async () => {
+    const origPost = axios.post;
+    let savedCount = 0;
+    axios.post = async (url) => {
+        assert.match(String(url), /oauth2\.googleapis\.com\/token/);
+        return {
+            data: {
+                access_token: "fresh-yt-access-token",
+                expires_in: 3600,
+            },
+        };
+    };
+
+    try {
+        await withEnv(
+            {
+                YOUTUBE_CLIENT_ID: PROD_CLIENT_ID,
+                YOUTUBE_CLIENT_SECRET: "unit-test-secret",
+                YOUTUBE_REDIRECT_URI: PROD_REDIRECT,
+                ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+            async () => {
+                const account = {
+                    encryptedAccessToken: encrypt("stale-yt-access-token"),
+                    encryptedRefreshToken: encrypt("valid-yt-refresh-token"),
+                    tokenExpiresAt: new Date(Date.now() - 60_000),
+                    async updateOne() {
+                        savedCount += 1;
+                    },
+                };
+
+                const token = await youtubeAdapter.ensureValidAccessToken(account);
+                assert.equal(token, "fresh-yt-access-token");
+                assert.equal(savedCount, 1);
+                assert.equal(decrypt(account.encryptedAccessToken), "fresh-yt-access-token");
+                assert.ok(account.tokenExpiresAt.getTime() > Date.now());
+            }
+        );
+    } finally {
+        axios.post = origPost;
+    }
+});
+
+test("YouTube publish formats Shorts and Long Videos correctly", async () => {
+    const origPost = axios.post;
+    const origPut = axios.put;
+    const recordedMetadata = [];
+
+    axios.post = async (url, body) => {
+        const u = String(url);
+        if (u.includes("upload/youtube/v3/videos")) {
+            recordedMetadata.push(body);
+            return {
+                headers: { location: "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=abc" },
+                data: {},
+            };
+        }
+        throw new Error(`Unexpected axios.post: ${u}`);
+    };
+
+    axios.put = async (url) => {
+        const u = String(url);
+        if (u.includes("upload_id=abc")) {
+            return {
+                data: { id: recordedMetadata.length === 1 ? "short123" : "long456" },
+            };
+        }
+        throw new Error(`Unexpected axios.put: ${u}`);
+    };
+
+    try {
+        await withEnv(
+            {
+                YOUTUBE_CLIENT_ID: PROD_CLIENT_ID,
+                YOUTUBE_CLIENT_SECRET: "unit-test-secret",
+                YOUTUBE_REDIRECT_URI: PROD_REDIRECT,
+            },
+            async () => {
+                const account = {
+                    accessToken: "valid-token",
+                    tokenExpiresAt: new Date(Date.now() + 3600_000),
+                    async save() {},
+                };
+
+                const shortRes = await youtubeAdapter.publish({
+                    account,
+                    accessToken: "valid-token",
+                    post: {
+                        postType: "SHORT",
+                        title: "Quick AI Tip",
+                        contentText: "Save hours every week",
+                        tags: ["ai", "productivity"],
+                        videoBuffer: Buffer.from("fake-mp4-data"),
+                        videoMimeType: "video/mp4",
+                    },
+                });
+                assert.equal(shortRes.id, "short123");
+                assert.equal(shortRes.url, "https://www.youtube.com/shorts/short123");
+                assert.match(recordedMetadata[0].snippet.title, /#Shorts/);
+                assert.match(recordedMetadata[0].snippet.description, /#Shorts/);
+                assert.ok(recordedMetadata[0].snippet.tags.includes("Shorts"));
+                assert.equal(recordedMetadata[0].status.privacyStatus, "public");
+
+                const futureIso = new Date(Date.now() + 86400_000).toISOString();
+                const longRes = await youtubeAdapter.publish({
+                    account,
+                    accessToken: "valid-token",
+                    post: {
+                        postType: "VIDEO",
+                        title: "Full SaaS Walkthrough",
+                        contentText: "Deep dive into Cortex AI",
+                        tags: ["saas"],
+                        privacyStatus: "public",
+                        publishAt: futureIso,
+                        videoBuffer: Buffer.from("fake-mp4-data"),
+                        videoMimeType: "video/mp4",
+                    },
+                });
+                assert.equal(longRes.id, "long456");
+                assert.equal(longRes.url, "https://www.youtube.com/watch?v=long456");
+                assert.doesNotMatch(recordedMetadata[1].snippet.title, /#Shorts/);
+                assert.equal(recordedMetadata[1].status.privacyStatus, "private");
+                assert.equal(recordedMetadata[1].status.publishAt, futureIso);
+            }
+        );
+    } finally {
+        axios.post = origPost;
+        axios.put = origPut;
     }
 });
