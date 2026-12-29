@@ -49,6 +49,10 @@ import youtubeRoutes from "./routes/youtube.routes.js";
 import tiktokRoutes from "./routes/tiktok.routes.js";
 import threadsRoutes from "./routes/threads.routes.js";
 import extendedSocialRoutes from "./routes/extendedSocial.routes.js";
+import setsRoutes from "./routes/sets.routes.js";
+import autopostRoutes from "./routes/autopost.routes.js";
+import announcementsRoutes from "./routes/announcements.routes.js";
+import developerRoutes from "./routes/developer.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -211,6 +215,10 @@ export function createApp() {
     app.use("/api/social/tiktok", tiktokRoutes);
     app.use("/api/social/threads", threadsRoutes);
     app.use("/api/social/ext", extendedSocialRoutes);
+    app.use("/api/content-tools", setsRoutes);
+    app.use("/api/autopost", autopostRoutes);
+    app.use("/api/announcements", announcementsRoutes);
+    app.use("/api/developer", developerRoutes);
 
     // 404 handler
     app.use("/api/*", (_req, res) => {

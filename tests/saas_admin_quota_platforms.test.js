@@ -82,3 +82,34 @@ test("Paddle and Safepay billing webhooks fail closed with 503 when secrets are 
         if (prevSafepay !== undefined) process.env.SAFEPAY_WEBHOOK_SECRET = prevSafepay;
     }
 });
+
+test("new Postiz-parity endpoints reject unauthenticated access and public API key route fails closed", async () => {
+    const app = createApp();
+    const server = app.listen(0);
+    const port = server.address().port;
+
+    const reqJson = (method, path, body, headers = {}) =>
+        new Promise((resolve, reject) => {
+            const req = request.request(
+                { hostname: "127.0.0.1", port, path, method, headers: { "Content-Type": "application/json", ...headers } },
+                (res) => {
+                    let data = "";
+                    res.on("data", (c) => (data += c));
+                    res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+                }
+            );
+            req.on("error", reject);
+            if (body) req.write(JSON.stringify(body));
+            req.end();
+        });
+
+    try {
+        assert.equal((await reqJson("GET", "/api/content-tools/sets")).status, 401);
+        assert.equal((await reqJson("GET", "/api/autopost")).status, 401);
+        assert.equal((await reqJson("GET", "/api/developer/webhooks")).status, 401);
+        assert.equal((await reqJson("POST", "/api/developer/public/posts", { platform: "linkedin", content: "hi" })).status, 401);
+        assert.equal((await reqJson("POST", "/api/announcements", { title: "t", message: "m" })).status, 401);
+    } finally {
+        server.close();
+    }
+});
