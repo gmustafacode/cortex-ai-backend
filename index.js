@@ -80,6 +80,24 @@ const bootstrapSuperAdmin = async () => {
     }
 };
 
+let initPromise = null;
+const ensureServerlessInit = async () => {
+    if (mongoose.connection.readyState === 1 && initPromise) {
+        return initPromise;
+    }
+    if (!initPromise) {
+        initPromise = (async () => {
+            await connectDB();
+            await bootstrapSuperAdmin();
+            await ensurePlatformConfigs();
+        })().catch((err) => {
+            initPromise = null;
+            throw err;
+        });
+    }
+    return initPromise;
+};
+
 export function createApp() {
     const app = express();
     app.disable("x-powered-by");
@@ -107,6 +125,24 @@ export function createApp() {
     });
     app.use(express.urlencoded({ extended: true, limit: "10mb" }));
     app.use(mongoSanitize);
+
+    // Lazy DB connection on Vercel serverless invocations (avoids FUNCTION_INVOCATION_FAILED)
+    if (process.env.VERCEL) {
+        app.use("/api", async (req, res, next) => {
+            try {
+                await ensureServerlessInit();
+                next();
+            } catch (err) {
+                console.error("[Serverless DB Init Error]:", err.message);
+                if (req.path === "/health") return next();
+                return res.status(503).json({
+                    success: false,
+                    code: "DB_UNAVAILABLE",
+                    message: "Database connection failed. Check MONGO_URI and network access.",
+                });
+            }
+        });
+    }
 
     // Rate limiting
     app.use("/api/auth/login", createRateLimiter({ windowMs: 15 * 60_000, max: 30, keyPrefix: "auth_login" }));
@@ -193,6 +229,9 @@ export function createApp() {
     return app;
 }
 
+const app = createApp();
+export default app;
+
 const startServer = async () => {
     const check = validateStartupEnv();
     for (const w of check.warnings) console.warn("[Env Warning]:", w);
@@ -206,15 +245,14 @@ const startServer = async () => {
     await ensurePlatformConfigs();
     startScheduler();
 
-    const app = createApp();
     const port = envConfig.port;
     app.listen(port, "0.0.0.0", () => {
         console.log(`[Cortex AI] Backend listening on http://0.0.0.0:${port}`);
     });
 };
 
-// Only start server when executed directly (allows importing createApp in tests)
-if (process.argv[1] && process.argv[1].endsWith("index.js")) {
+// Only start HTTP listener when executed directly outside Vercel serverless
+if (!process.env.VERCEL && process.argv[1] && process.argv[1].endsWith("index.js")) {
     startServer().catch((err) => {
         console.error("[Startup Fatal]:", err.message);
         process.exit(1);

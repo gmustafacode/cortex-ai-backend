@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import http from "node:http";
-import { createApp } from "../index.js";
+import defaultApp, { createApp } from "../index.js";
 
 function startTestServer() {
     const app = createApp();
@@ -85,4 +87,12 @@ test("stripe webhook fails closed with 503 when STRIPE_WEBHOOK_SECRET missing", 
         if (prev) process.env.STRIPE_WEBHOOK_SECRET = prev;
         server.close();
     }
+});
+
+test("default export and vercel.json are configured for Vercel serverless", () => {
+    assert.equal(typeof defaultApp, "function");
+    const vcPath = path.resolve(import.meta.dirname, "..", "vercel.json");
+    const vc = JSON.parse(fs.readFileSync(vcPath, "utf8"));
+    assert.equal(vc.builds?.[0]?.src, "index.js");
+    assert.equal(vc.builds?.[0]?.use, "@vercel/node");
 });
