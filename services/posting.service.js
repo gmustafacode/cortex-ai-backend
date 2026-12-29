@@ -1,0 +1,326 @@
+import axios from "axios";
+import SocialAccount from "../models/socialAccount.model.js";
+import { decrypt, isEncrypted } from "../utils/encryption.js";
+import { publishLinkedInVideo } from "../controllers/linkedin/videoPost.controller.js";
+import { isPlatformActive } from "../middleware/platformAccess.js";
+import { getAdapter } from "../integrations/registry.js";
+import {
+    AdapterError,
+    classifyProviderError,
+    resolveAccountAccessToken,
+} from "../integrations/adapter.interface.js";
+
+/**
+ * Unified publishing dispatcher for all 7 Cortex AI platforms.
+ * Always enforces global platform freeze (MAINTENANCE) inside the worker before API calls.
+ */
+export const publishPost = async (post) => {
+    const platform = String(post.platform || "linkedin").toLowerCase();
+
+    if (!(await isPlatformActive(platform))) {
+        throw new AdapterError(`PLATFORM_MAINTENANCE: ${platform} is temporarily frozen by administrator.`, {
+            code: "PLATFORM_MAINTENANCE",
+            status: 503,
+            retryable: false,
+            needsAction: false,
+        });
+    }
+
+    let account = null;
+    const accountReference = post.socialAccountId;
+    const accountId = accountReference?._id || (typeof accountReference === "string" ? accountReference : null);
+
+    if (accountId && post.userId) {
+        account = await SocialAccount.findOne({ _id: accountId, userId: String(post.userId) });
+    }
+    if (!account && post.userId) {
+        const uid = String(post.userId);
+        account = await SocialAccount.findOne({
+            userId: { $in: [uid, post.userId] },
+            platform,
+            isConnected: true,
+        }).sort({ updatedAt: -1 });
+
+        if (!account) {
+            account = await SocialAccount.findOne({
+                userId: { $in: [uid, post.userId] },
+                platform,
+                status: "active",
+            }).sort({ updatedAt: -1 });
+        }
+    }
+
+    if (!account) {
+        throw new AdapterError(`No connected ${platform} social account found for this user.`, {
+            code: "ACCOUNT_NOT_CONNECTED",
+            status: 404,
+            retryable: false,
+            needsAction: true,
+        });
+    }
+
+    post.socialAccountId = account;
+    const accessToken = resolveAccountAccessToken(account);
+    if (!accessToken && platform !== "facebook") {
+        throw new AdapterError(`Missing access token for ${platform}. Please reconnect the account.`, {
+            code: "AUTH_EXPIRED",
+            status: 401,
+            retryable: false,
+            needsAction: true,
+        });
+    }
+
+    // New adapter registry (YouTube, TikTok, Threads)
+    const adapter = getAdapter(platform);
+    if (adapter) {
+        return adapter.publish({ account, post, accessToken });
+    }
+
+    switch (platform) {
+        case "linkedin":
+            return publishToLinkedIn(account, post, accessToken);
+        case "facebook":
+            return publishToFacebook(account, post, accessToken);
+        case "x":
+            return publishToX(account, post, accessToken);
+        case "instagram":
+            return publishToInstagram(account, post, accessToken);
+        default:
+            throw new AdapterError(`Platform ${platform} is not supported.`, {
+                code: "UNSUPPORTED_PLATFORM",
+                status: 400,
+                needsAction: true,
+            });
+    }
+};
+
+const publishToLinkedIn = async (account, post, accessToken) => {
+    try {
+        const personUrn = account.platformUserId.startsWith("urn:li:")
+            ? account.platformUserId
+            : `urn:li:person:${account.platformUserId}`;
+        const version = process.env.LINKEDIN_VERSION || "202501";
+        const mediaUrl = post.mediaUrl || post.mediaUrls?.[0];
+        const postType = String(post.postType || "TEXT").toUpperCase();
+
+        if (postType === "VIDEO" && mediaUrl) {
+            const vidRes = await axios.get(mediaUrl, { responseType: "arraybuffer", timeout: 120000 });
+            const buffer = Buffer.from(vidRes.data);
+            const title = post.title || "Video";
+            const videoResult = await publishLinkedInVideo({
+                author: personUrn,
+                accessToken,
+                version,
+                commentary: post.contentText || post.content || "",
+                title,
+                buffer,
+                size: buffer.length,
+            });
+            return { id: videoResult.postId };
+        }
+
+        const payload = {
+            author: personUrn,
+            commentary: post.contentText || post.content || "",
+            visibility: "PUBLIC",
+            distribution: {
+                feedDistribution: "MAIN_FEED",
+                targetEntities: [],
+                thirdPartyDistributionChannels: [],
+            },
+            lifecycleState: "PUBLISHED",
+        };
+
+        if (post.linkUrl || post.articleUrl) {
+            payload.content = {
+                article: {
+                    source: post.linkUrl || post.articleUrl,
+                    title: post.title || post.linkTitle || "Article",
+                    description: post.description || post.linkDescription || post.contentText || "",
+                },
+            };
+        }
+
+        const response = await axios.post("https://api.linkedin.com/rest/posts", payload, {
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "LinkedIn-Version": version,
+                "X-Restli-Protocol-Version": "2.0.0",
+                "Content-Type": "application/json",
+            },
+        });
+        return { id: response.headers["x-restli-id"] || response.data?.id };
+    } catch (err) {
+        throw classifyProviderError("linkedin", err);
+    }
+};
+
+const publishToFacebook = async (account, post) => {
+    try {
+        const apiVersion = process.env.FACEBOOK_API_VERSION || "v22.0";
+        const graphUrl = `https://graph.facebook.com/${apiVersion}`;
+        const pages = account.metadata?.pages || [];
+        if (pages.length === 0) {
+            throw new AdapterError(
+                "No Facebook Page connected. Sync a Facebook Page in Connected Accounts before publishing.",
+                { code: "NO_PAGE_CONNECTED", status: 400, needsAction: true }
+            );
+        }
+
+        const targetPageId = post.targetId;
+        const page = targetPageId ? pages.find((p) => p.id === targetPageId) || pages[0] : pages[0];
+        const rawPageToken = page?.encryptedAccessToken || page?.access_token;
+        if (!rawPageToken) {
+            throw new AdapterError(`Page access token missing for "${page?.name || page?.id}"`, {
+                code: "AUTH_EXPIRED",
+                status: 401,
+                needsAction: true,
+            });
+        }
+        const pageAccessToken = isEncrypted(rawPageToken) ? decrypt(rawPageToken) : rawPageToken;
+        const pageId = page.id;
+        const message = post.contentText || post.content || "";
+        const mediaUrl = post.mediaUrl || post.mediaUrls?.[0];
+        const postType = String(post.postType || "TEXT").toUpperCase();
+
+        if (postType === "IMAGE" && mediaUrl) {
+            const response = await axios.post(`${graphUrl}/${pageId}/photos`, null, {
+                params: { url: mediaUrl, caption: message, access_token: pageAccessToken },
+            });
+            return { id: response.data?.post_id || response.data?.id };
+        }
+        if (postType === "VIDEO" && mediaUrl) {
+            const response = await axios.post(`${graphUrl}/${pageId}/videos`, null, {
+                params: { file_url: mediaUrl, description: message, access_token: pageAccessToken },
+            });
+            return { id: response.data?.id };
+        }
+        if (post.linkUrl || post.articleUrl) {
+            const response = await axios.post(`${graphUrl}/${pageId}/feed`, null, {
+                params: { message, link: post.linkUrl || post.articleUrl, access_token: pageAccessToken },
+            });
+            return { id: response.data?.id };
+        }
+        const response = await axios.post(`${graphUrl}/${pageId}/feed`, null, {
+            params: { message, access_token: pageAccessToken },
+        });
+        return { id: response.data?.id };
+    } catch (err) {
+        throw classifyProviderError("facebook", err);
+    }
+};
+
+const publishToX = async (_account, post, accessToken) => {
+    try {
+        const text = (post.contentText || post.content || "").slice(0, 280);
+        const response = await axios.post(
+            "https://api.twitter.com/2/tweets",
+            { text },
+            {
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    "Content-Type": "application/json",
+                },
+            }
+        );
+        return { id: response.data?.data?.id };
+    } catch (err) {
+        throw classifyProviderError("x", err);
+    }
+};
+
+async function waitForInstagramContainer(graphUrl, containerId, accessToken, maxAttempts = 12) {
+    for (let i = 0; i < maxAttempts; i++) {
+        const res = await axios.get(`${graphUrl}/${containerId}`, {
+            params: { fields: "status_code,status", access_token: accessToken },
+        });
+        const statusCode = res.data?.status_code;
+        if (statusCode === "FINISHED") return true;
+        if (statusCode === "ERROR" || statusCode === "EXPIRED") {
+            throw new AdapterError(`Instagram container processing failed: ${res.data?.status || statusCode}`, {
+                code: "MEDIA_PROCESSING_FAILED",
+                needsAction: true,
+            });
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+    }
+    return false;
+}
+
+const publishToInstagram = async (account, post, accessToken) => {
+    try {
+        const apiVersion = process.env.INSTAGRAM_API_VERSION || "v22.0";
+        const graphUrl = `https://graph.facebook.com/${apiVersion}`;
+        const mediaUrls = Array.isArray(post.mediaUrls) && post.mediaUrls.length > 0
+            ? post.mediaUrls
+            : (post.mediaUrl ? [post.mediaUrl] : []);
+        const postType = String(post.postType || "IMAGE").toUpperCase();
+
+        if (mediaUrls.length === 0) {
+            throw new AdapterError("Instagram requires at least one image or video URL.", {
+                code: "MEDIA_INVALID",
+                status: 400,
+                needsAction: true,
+            });
+        }
+
+        let containerId;
+        if (postType === "CAROUSEL" && mediaUrls.length >= 2) {
+            const childIds = [];
+            for (const url of mediaUrls.slice(0, 10)) {
+                const isVideo = /\.(mp4|mov|webm)(\?|$)/i.test(url);
+                const child = await axios.post(`${graphUrl}/${account.platformUserId}/media`, null, {
+                    params: {
+                        ...(isVideo ? { media_type: "VIDEO", video_url: url } : { image_url: url }),
+                        is_carousel_item: true,
+                        access_token: accessToken,
+                    },
+                });
+                if (child.data?.id) childIds.push(child.data.id);
+            }
+            const carouselRes = await axios.post(`${graphUrl}/${account.platformUserId}/media`, null, {
+                params: {
+                    media_type: "CAROUSEL",
+                    children: childIds.join(","),
+                    caption: post.contentText || "",
+                    access_token: accessToken,
+                },
+            });
+            containerId = carouselRes.data?.id;
+        } else if (postType === "VIDEO" || postType === "REEL") {
+            const res = await axios.post(`${graphUrl}/${account.platformUserId}/media`, null, {
+                params: {
+                    media_type: "REELS",
+                    video_url: mediaUrls[0],
+                    caption: post.contentText || "",
+                    access_token: accessToken,
+                },
+            });
+            containerId = res.data?.id;
+        } else {
+            const res = await axios.post(`${graphUrl}/${account.platformUserId}/media`, null, {
+                params: {
+                    image_url: mediaUrls[0],
+                    caption: post.contentText || "",
+                    access_token: accessToken,
+                },
+            });
+            containerId = res.data?.id;
+        }
+
+        if (!containerId) {
+            throw new AdapterError("Instagram container ID not received.", { retryable: true });
+        }
+
+        if (postType === "VIDEO" || postType === "REEL" || postType === "CAROUSEL") {
+            await waitForInstagramContainer(graphUrl, containerId, accessToken);
+        }
+
+        const publishRes = await axios.post(`${graphUrl}/${account.platformUserId}/media_publish`, null, {
+            params: { creation_id: containerId, access_token: accessToken },
+        });
+        return { id: publishRes.data?.id };
+    } catch (err) {
+        throw classifyProviderError("instagram", err);
+    }
+};
