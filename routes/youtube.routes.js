@@ -7,6 +7,7 @@ import { buildOAuthHandlers } from "../controllers/adapterOAuth.controller.js";
 import { publishPost } from "../services/posting.service.js";
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { consumeQuota } from "../services/quota.service.js";
+import { youtubeAdapter } from "../integrations/youtube.adapter.js";
 
 const router = express.Router();
 const handlers = buildOAuthHandlers("youtube");
@@ -16,6 +17,9 @@ router.get("/callback", handlers.callback);
 
 router.use(authMiddleware);
 router.get("/status", authorizePermissions(PERMISSIONS.socialAccounts.read), handlers.getStatus);
+router.get("/diagnostics", authorizePermissions(PERMISSIONS.socialAccounts.read), (_req, res) => {
+    res.json({ success: true, diagnostics: youtubeAdapter.getDiagnostics() });
+});
 router.get("/analytics", authorizePermissions(PERMISSIONS.analytics.read), handlers.getAnalytics);
 router.post(
     "/publish",

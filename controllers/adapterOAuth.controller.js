@@ -38,14 +38,22 @@ export function buildOAuthHandlers(platform) {
             if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
 
             const pkce = platform === "tiktok" ? generatePKCE() : null;
+            const redirectUri = typeof adapter.getRedirectUri === "function" ? adapter.getRedirectUri() : null;
             const state = await createOAuthState({
                 provider: platform,
                 userId,
                 codeVerifier: pkce?.codeVerifier || null,
+                redirectUri,
                 isMobileFlow: req.query.mobile === "1",
             });
 
-            const authUrl = adapter.getAuthUrl({ state, codeChallenge: pkce?.codeChallenge });
+            const authUrl = adapter.getAuthUrl({ state, codeChallenge: pkce?.codeChallenge, redirectUri });
+            if (typeof adapter.getDiagnostics === "function") {
+                console.log(`[${platform.toUpperCase()} OAuth Diagnostics]`, JSON.stringify({
+                    endpoint: req.originalUrl?.split("?")[0] || `/api/social/${platform}/connect`,
+                    ...adapter.getDiagnostics(redirectUri),
+                }));
+            }
             if (req.query.format === "json") {
                 return res.json({ success: true, authUrl });
             }

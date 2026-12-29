@@ -6,6 +6,67 @@ const YOUTUBE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3";
 const YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos";
 
+const cleanEnv = (val) => {
+    if (typeof val !== "string") return "";
+    return val.trim().replace(/^["']|["']$/g, "");
+};
+
+const normalizeRedirectUri = (val) => cleanEnv(val).replace(/\/+$/, "");
+
+export function maskClientId(clientId) {
+    const clean = cleanEnv(clientId);
+    if (!clean) return "<NOT_SET>";
+    const suffix = clean.includes(".apps.googleusercontent.com") ? ".apps.googleusercontent.com" : "";
+    const prefix = clean.slice(0, Math.min(12, clean.length));
+    return suffix ? `${prefix}****${suffix}` : `${prefix}****`;
+}
+
+/**
+ * Single authoritative source for YouTube OAuth 2.0 configuration.
+ * Intentionally does NOT fall back to GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+ * so Google Sign-In credentials can never silently hijack YouTube OAuth.
+ */
+export function getYouTubeOAuthConfig() {
+    const clientId = cleanEnv(process.env.YOUTUBE_CLIENT_ID);
+    const clientSecret = cleanEnv(process.env.YOUTUBE_CLIENT_SECRET);
+    const redirectUri = normalizeRedirectUri(process.env.YOUTUBE_REDIRECT_URI);
+
+    return {
+        clientId,
+        clientSecret,
+        redirectUri,
+        source: "YOUTUBE_CLIENT_ID",
+        configured: Boolean(clientId && clientSecret && redirectUri),
+    };
+}
+
+export function getYouTubeOAuthDiagnostics(overrideRedirectUri = null) {
+    const cfg = getYouTubeOAuthConfig();
+    const effectiveRedirectUri = overrideRedirectUri ? normalizeRedirectUri(overrideRedirectUri) : cfg.redirectUri;
+    const issues = [];
+    if (!cfg.clientId) issues.push("YOUTUBE_CLIENT_ID is missing");
+    if (!cfg.clientSecret) issues.push("YOUTUBE_CLIENT_SECRET is missing");
+    if (!effectiveRedirectUri) issues.push("YOUTUBE_REDIRECT_URI is missing");
+    if (process.env.NODE_ENV === "production" && effectiveRedirectUri && !/^https:\/\//i.test(effectiveRedirectUri)) {
+        issues.push("YOUTUBE_REDIRECT_URI must use https:// in production");
+    }
+
+    return {
+        environment: process.env.VERCEL_ENV || process.env.NODE_ENV || "development",
+        deploymentId: process.env.VERCEL_DEPLOYMENT_ID || process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 7) || null,
+        clientIdSource: cfg.source,
+        clientIdPresent: Boolean(cfg.clientId),
+        clientIdMasked: maskClientId(cfg.clientId),
+        clientSecretConfigured: Boolean(cfg.clientSecret),
+        googleClientIdFallbackDisabled: true,
+        configuredRedirectUri: cfg.redirectUri || null,
+        effectiveRedirectUri: effectiveRedirectUri || null,
+        status: issues.length === 0 ? "VALID" : "INVALID",
+        issues,
+        timestamp: new Date().toISOString(),
+    };
+}
+
 export const youtubeAdapter = {
     platform: "youtube",
     label: "YouTube",
@@ -22,21 +83,36 @@ export const youtubeAdapter = {
     },
 
     isConfigured() {
-        return Boolean(
-            (process.env.YOUTUBE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID) &&
-            (process.env.YOUTUBE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET) &&
-            process.env.YOUTUBE_REDIRECT_URI
-        );
+        return getYouTubeOAuthConfig().configured;
+    },
+
+    getRedirectUri() {
+        return getYouTubeOAuthConfig().redirectUri;
+    },
+
+    getDiagnostics(overrideRedirectUri = null) {
+        return getYouTubeOAuthDiagnostics(overrideRedirectUri);
     },
 
     getAuthUrl({ state, redirectUri }) {
-        const clientId = process.env.YOUTUBE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID;
-        if (!clientId) {
-            throw new AdapterError("YOUTUBE_CLIENT_ID is not configured", { code: "NOT_CONFIGURED", status: 503 });
+        const cfg = getYouTubeOAuthConfig();
+        if (!cfg.clientId || !cfg.clientSecret) {
+            throw new AdapterError(
+                "YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET must be explicitly configured (fallback to GOOGLE_CLIENT_ID is disabled).",
+                { code: "NOT_CONFIGURED", status: 503 }
+            );
         }
+        const effectiveRedirectUri = redirectUri ? normalizeRedirectUri(redirectUri) : cfg.redirectUri;
+        if (!effectiveRedirectUri) {
+            throw new AdapterError("YOUTUBE_REDIRECT_URI must be explicitly configured.", {
+                code: "NOT_CONFIGURED",
+                status: 503,
+            });
+        }
+
         const params = new URLSearchParams({
-            client_id: clientId,
-            redirect_uri: redirectUri || process.env.YOUTUBE_REDIRECT_URI,
+            client_id: cfg.clientId,
+            redirect_uri: effectiveRedirectUri,
             response_type: "code",
             access_type: "offline",
             prompt: "consent",
@@ -50,16 +126,22 @@ export const youtubeAdapter = {
     },
 
     async exchangeCode({ code, redirectUri }) {
-        const clientId = process.env.YOUTUBE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID;
-        const clientSecret = process.env.YOUTUBE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET;
+        const cfg = getYouTubeOAuthConfig();
+        if (!cfg.clientId || !cfg.clientSecret) {
+            throw new AdapterError("YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET not configured.", {
+                code: "NOT_CONFIGURED",
+                status: 503,
+            });
+        }
+        const effectiveRedirectUri = redirectUri ? normalizeRedirectUri(redirectUri) : cfg.redirectUri;
         try {
             const res = await axios.post(
                 YOUTUBE_TOKEN_URL,
                 new URLSearchParams({
                     code,
-                    client_id: clientId,
-                    client_secret: clientSecret,
-                    redirect_uri: redirectUri || process.env.YOUTUBE_REDIRECT_URI,
+                    client_id: cfg.clientId,
+                    client_secret: cfg.clientSecret,
+                    redirect_uri: effectiveRedirectUri,
                     grant_type: "authorization_code",
                 }),
                 { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
@@ -79,14 +161,19 @@ export const youtubeAdapter = {
                 needsAction: true,
             });
         }
-        const clientId = process.env.YOUTUBE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID;
-        const clientSecret = process.env.YOUTUBE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET;
+        const cfg = getYouTubeOAuthConfig();
+        if (!cfg.clientId || !cfg.clientSecret) {
+            throw new AdapterError("YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET not configured.", {
+                code: "NOT_CONFIGURED",
+                status: 503,
+            });
+        }
         try {
             const res = await axios.post(
                 YOUTUBE_TOKEN_URL,
                 new URLSearchParams({
-                    client_id: clientId,
-                    client_secret: clientSecret,
+                    client_id: cfg.clientId,
+                    client_secret: cfg.clientSecret,
                     refresh_token: refreshToken,
                     grant_type: "refresh_token",
                 }),
@@ -146,7 +233,6 @@ export const youtubeAdapter = {
     async publish({ post, accessToken }) {
         const { mediaUrl } = this.validateMedia(post);
         try {
-            // Download video stream/buffer from media storage (Cloudinary)
             const mediaRes = await axios.get(mediaUrl, { responseType: "arraybuffer", timeout: 120000 });
             const videoBuffer = Buffer.from(mediaRes.data);
             const contentType = mediaRes.headers["content-type"] || "video/mp4";
@@ -175,7 +261,6 @@ export const youtubeAdapter = {
                 metadata.status.publishAt = new Date(post.publishAt).toISOString();
             }
 
-            // Step 1: Initiate resumable upload session
             const initRes = await axios.post(
                 `${YOUTUBE_UPLOAD_URL}?uploadType=resumable&part=snippet,status`,
                 metadata,
@@ -197,7 +282,6 @@ export const youtubeAdapter = {
                 });
             }
 
-            // Step 2: Upload video bytes
             const uploadRes = await axios.put(uploadLocation, videoBuffer, {
                 headers: {
                     "Content-Type": contentType,
