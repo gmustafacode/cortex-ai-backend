@@ -1,11 +1,15 @@
 import { youtubeAdapter } from "./youtube.adapter.js";
 import { tiktokAdapter } from "./tiktok.adapter.js";
 import { threadsAdapter } from "./threads.adapter.js";
+import { EXTENDED_ADAPTER_MAP, EXTENDED_ADAPTER_SPECS } from "./extended.adapters.js";
 
 const CAPABILITIES = {
     facebook: {
         platform: "facebook",
         label: "Facebook",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "live_tested",
         oauth: true,
         refreshToken: false,
         text: true,
@@ -20,6 +24,9 @@ const CAPABILITIES = {
     instagram: {
         platform: "instagram",
         label: "Instagram",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "live_tested",
         oauth: true,
         refreshToken: true,
         text: false,
@@ -34,6 +41,9 @@ const CAPABILITIES = {
     linkedin: {
         platform: "linkedin",
         label: "LinkedIn",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "live_tested",
         oauth: true,
         refreshToken: true,
         text: true,
@@ -48,6 +58,9 @@ const CAPABILITIES = {
     x: {
         platform: "x",
         label: "X / Twitter",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "awaiting_credentials",
         oauth: true,
         refreshToken: true,
         text: true,
@@ -59,12 +72,52 @@ const CAPABILITIES = {
         analytics: true,
         isConfigured: () => Boolean(process.env.X_CLIENT_ID && process.env.X_CLIENT_SECRET),
     },
-    youtube: { ...youtubeAdapter.capabilities, platform: "youtube", label: "YouTube", isConfigured: () => youtubeAdapter.isConfigured() },
-    tiktok: { ...tiktokAdapter.capabilities, platform: "tiktok", label: "TikTok", isConfigured: () => tiktokAdapter.isConfigured() },
-    threads: { ...threadsAdapter.capabilities, platform: "threads", label: "Threads", isConfigured: () => threadsAdapter.isConfigured() },
+    youtube: {
+        ...youtubeAdapter.capabilities,
+        platform: "youtube",
+        label: "YouTube",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "live_tested",
+        isConfigured: () => youtubeAdapter.isConfigured(),
+    },
+    tiktok: {
+        ...tiktokAdapter.capabilities,
+        platform: "tiktok",
+        label: "TikTok",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "live_tested",
+        isConfigured: () => tiktokAdapter.isConfigured(),
+    },
+    threads: {
+        ...threadsAdapter.capabilities,
+        platform: "threads",
+        label: "Threads",
+        category: "core",
+        authType: "oauth2",
+        statusCategory: "awaiting_credentials",
+        isConfigured: () => threadsAdapter.isConfigured(),
+    },
 };
 
+for (const ext of EXTENDED_ADAPTER_SPECS) {
+    CAPABILITIES[ext.platform] = {
+        ...ext.capabilities,
+        platform: ext.platform,
+        label: ext.label,
+        category: ext.category,
+        authType: ext.authType,
+        envVars: ext.envVars,
+        credentialFields: ext.credentialFields,
+        approvalNote: ext.approvalNote,
+        statusCategory: ext.getStatusCategory(),
+        isConfigured: () => ext.isConfigured(),
+    };
+}
+
 export const ADAPTERS = {
+    ...EXTENDED_ADAPTER_MAP,
     youtube: youtubeAdapter,
     tiktok: tiktokAdapter,
     threads: threadsAdapter,
@@ -76,7 +129,13 @@ export const getAllPlatformCapabilities = () =>
     Object.values(CAPABILITIES).map((c) => ({
         platform: c.platform,
         label: c.label,
+        category: c.category || "social",
+        authType: c.authType || "oauth2",
         configured: c.isConfigured(),
+        statusCategory: c.statusCategory || (c.isConfigured() ? "ready" : "awaiting_credentials"),
+        envVars: c.envVars || [],
+        credentialFields: c.credentialFields || [],
+        approvalNote: c.approvalNote || null,
         capabilities: {
             oauth: c.oauth,
             refreshToken: c.refreshToken,

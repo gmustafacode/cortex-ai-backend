@@ -48,6 +48,7 @@ import instagramRoutes from "./routes/instagram.routes.js";
 import youtubeRoutes from "./routes/youtube.routes.js";
 import tiktokRoutes from "./routes/tiktok.routes.js";
 import threadsRoutes from "./routes/threads.routes.js";
+import extendedSocialRoutes from "./routes/extendedSocial.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -117,10 +118,10 @@ export function createApp() {
         credentials: true,
     }));
 
-    // Preserve raw body for Stripe webhook HMAC verification while parsing JSON everywhere else
+    // Preserve raw body for Stripe/Paddle/Safepay webhook HMAC verification while parsing JSON everywhere else
     const jsonParser = express.json({ limit: "10mb" });
     app.use((req, res, next) => {
-        if (req.originalUrl === "/api/billing/webhook") return next();
+        if (req.originalUrl.startsWith("/api/billing/webhook")) return next();
         return jsonParser(req, res, next);
     });
     app.use(express.urlencoded({ extended: true, limit: "10mb" }));
@@ -209,6 +210,7 @@ export function createApp() {
     app.use("/api/social/youtube", youtubeRoutes);
     app.use("/api/social/tiktok", tiktokRoutes);
     app.use("/api/social/threads", threadsRoutes);
+    app.use("/api/social/ext", extendedSocialRoutes);
 
     // 404 handler
     app.use("/api/*", (_req, res) => {

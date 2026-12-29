@@ -43,6 +43,13 @@ const authMiddleware = async (req, res, next) => {
                 code: "ACCOUNT_SUSPENDED",
             });
         }
+        if (user.status === "blocked" || user.isBlocked) {
+            return res.status(403).json({
+                success: false,
+                message: user.blockedReason || "Account has been blocked by administrator.",
+                code: "ACCOUNT_BLOCKED",
+            });
+        }
 
         req.user = user;
         req.workspaceOwnerId = resolveWorkspaceOwnerId(user);

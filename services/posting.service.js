@@ -5,6 +5,8 @@ import { publishLinkedInVideo } from "../controllers/linkedin/videoPost.controll
 import { getLinkedInVersion } from "../controllers/linkedin/helpers.js";
 import { isPlatformActive } from "../middleware/platformAccess.js";
 import { getAdapter } from "../integrations/registry.js";
+import PublishingLog from "../models/publishingLog.model.js";
+import { isPlatformAllowedForWorkspace } from "./quota.service.js";
 import {
     AdapterError,
     classifyProviderError,
@@ -12,19 +14,42 @@ import {
 } from "../integrations/adapter.interface.js";
 
 /**
- * Unified publishing dispatcher for all 7 Cortex AI platforms.
- * Always enforces global platform freeze (MAINTENANCE) inside the worker before API calls.
+ * Unified publishing dispatcher for all Cortex AI platforms (core 7 + 25 extended).
+ * Enforces global platform freeze (MAINTENANCE), workspace platform restrictions,
+ * and records PublishingLog entries.
  */
 export const publishPost = async (post) => {
+    const startedAt = Date.now();
     const platform = String(post.platform || "linkedin").toLowerCase();
 
     if (!(await isPlatformActive(platform))) {
+        await PublishingLog.create({
+            workspaceOwnerId: String(post.workspaceOwnerId || post.userId || "unknown"),
+            userId: String(post.userId || "unknown"),
+            postId: post._id ? String(post._id) : null,
+            platform,
+            status: "skipped_frozen",
+            errorCode: "PLATFORM_MAINTENANCE",
+            errorMessage: `${platform} is temporarily frozen by administrator.`,
+        }).catch(() => {});
         throw new AdapterError(`PLATFORM_MAINTENANCE: ${platform} is temporarily frozen by administrator.`, {
             code: "PLATFORM_MAINTENANCE",
             status: 503,
             retryable: false,
             needsAction: false,
         });
+    }
+
+    if (post.userId) {
+        const platCheck = await isPlatformAllowedForWorkspace(String(post.workspaceOwnerId || post.userId), platform).catch(() => ({ allowed: true }));
+        if (!platCheck.allowed) {
+            throw new AdapterError(platCheck.reason, {
+                code: "PLATFORM_DISABLED_FOR_WORKSPACE",
+                status: 403,
+                retryable: false,
+                needsAction: true,
+            });
+        }
     }
 
     let account = null;

@@ -26,8 +26,19 @@ const userSchema = new mongoose.Schema({
         owner: { type: String, default: null },   // user id that created the workspace
         name: { type: String, default: null },
     },
-    // Account status: "active" | "suspended"
-    status: { type: String, enum: ["active", "suspended"], default: "active" },
+    // Account status: "active" | "suspended" | "blocked"
+    status: { type: String, enum: ["active", "suspended", "blocked"], default: "active" },
+    isBlocked: { type: Boolean, default: false },
+    blockedReason: { type: String, default: null },
+    blockedAt: { type: Date, default: null },
+    suspendedAt: { type: Date, default: null },
+    lastLoginAt: { type: Date, default: null },
+    // Granular workspace role & custom role support (does not weaken ROLES)
+    workspaceRole: { type: String, default: "ORG_OWNER" },
+    customRoleId: { type: mongoose.Schema.Types.ObjectId, ref: "Role", default: null },
+    customPermissions: [{ type: String }],
+    allowedPlatforms: [{ type: String }],
+    disabledPlatforms: [{ type: String }],
     // Role assignment metadata
     roleGrantedBy: { type: String, default: null }, // user id that last changed the role
     roleChangedAt: { type: Date, default: null },

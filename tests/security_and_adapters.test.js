@@ -48,8 +48,8 @@ test("classifyProviderError categorizes retryable vs needsAction errors accurate
 
 test("registry exposes all 7 required platforms with accurate adapters", () => {
     const caps = getAllPlatformCapabilities();
-    const keys = caps.map((c) => c.platform).sort();
-    assert.deepEqual(keys, ["facebook", "instagram", "linkedin", "threads", "tiktok", "x", "youtube"]);
+    const coreKeys = caps.filter((c) => c.category === "core").map((c) => c.platform).sort();
+    assert.deepEqual(coreKeys, ["facebook", "instagram", "linkedin", "threads", "tiktok", "x", "youtube"]);
     assert.ok(getAdapter("youtube"));
     assert.ok(getAdapter("tiktok"));
     assert.ok(getAdapter("threads"));
