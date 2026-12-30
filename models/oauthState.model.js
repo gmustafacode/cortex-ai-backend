@@ -6,7 +6,8 @@ const oauthStateSchema = new mongoose.Schema(
         provider: {
             type: String,
             required: true,
-            enum: ["facebook", "instagram", "linkedin", "x", "tiktok", "youtube", "threads", "google", "github"],
+            lowercase: true,
+            trim: true,
         },
         userId: { type: String, required: true },
         codeVerifier: { type: String, default: null },

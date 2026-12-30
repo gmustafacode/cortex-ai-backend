@@ -60,6 +60,7 @@ import platformAccessRoutes from "./routes/platformAccess.routes.js";
 import adminPlatformAccessRoutes from "./routes/adminPlatformAccess.routes.js";
 import adminConversationsRoutes from "./routes/adminConversations.routes.js";
 import superAdminConversationsRoutes from "./routes/superAdminConversations.routes.js";
+import adAccountsRoutes from "./routes/adAccounts.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -220,6 +221,7 @@ export function createApp() {
     app.use("/api/admin/conversations", superAdminConversationsRoutes);
     app.use("/api/admin-conversations", adminConversationsRoutes);
     app.use("/api/platform-access", platformAccessRoutes);
+    app.use("/api/ads", adAccountsRoutes);
     app.use("/api/super-admin", adminRoutes);
 
     // 7 Social Platform Adapter Routes
