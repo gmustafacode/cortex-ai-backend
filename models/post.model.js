@@ -17,11 +17,36 @@ const postSchema = new mongoose.Schema({
     
     status: { 
         type: String, 
-        enum: ["draft", "scheduled", "processing", "published", "failed", "queued", "approved", "rejected"], 
+        enum: [
+            "draft",
+            "awaiting_approval",
+            "scheduled",
+            "queued",
+            "uploading",
+            "processing",
+            "publishing",
+            "retrying",
+            "partial",
+            "published",
+            "failed",
+            "needs_action",
+            "cancelled",
+            "approved",
+            "rejected",
+        ], 
         default: "draft" 
     },
     scheduledAt: { type: Date },
+    publishedAt: { type: Date, default: null },
     timezone: { type: String, default: "UTC" },
+    title: { type: String, default: null },
+    description: { type: String, default: null },
+    linkUrl: { type: String, default: null },
+    tags: [{ type: String }],
+    isShort: { type: Boolean, default: false },
+    channelSettings: { type: mongoose.Schema.Types.Mixed, default: {} },
+    platformResults: { type: mongoose.Schema.Types.Mixed, default: {} },
+    resultUrl: { type: String, default: null },
     
     platformPostId: { type: String },
     lastError: { type: String }

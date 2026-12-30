@@ -6,6 +6,8 @@ import ContentAiAnalysis from "../models/contentAiAnalysis.model.js";
 import AIProcessingLog from "../models/aiProcessingLog.model.js";
 import AILearningExample from "../models/aiLearningExample.model.js";
 import Preference from "../models/preference.model.js";
+import Business from "../models/business.model.js";
+import { PLATFORM_CATALOG, normalizePlatformId } from "../utils/platformCatalog.js";
 
 async function safeLogAI({ userId, actionType, prompt, response, modelUsed, status, errorMessage }) {
     try {
@@ -80,72 +82,120 @@ export const stripEmojis = (text) => {
         .trim();
 };
 
-// ─── Generate post content (Tailored LinkedIn Thought Leadership) ─────────────
+export const validateGeneratedContent = (text, platform = "linkedin") => {
+    const clean = String(text || "").trim();
+    const spec = PLATFORM_CATALOG[normalizePlatformId(platform)] || {};
+    const maxChars = spec.maxTextChars || 3000;
+    const warnings = [];
+    if (!clean) warnings.push("Generated content is empty.");
+    if (clean.length > maxChars) warnings.push(`Content exceeds ${maxChars} character limit for ${platform}.`);
+    if (/guaranteed\s+(viral|100k|1m|million|views|impressions)/i.test(clean)) {
+        warnings.push("Removed or flagged unsupported viral guarantee claim.");
+    }
+    const hashtags = clean.match(/#[A-Za-z0-9_]+/g) || [];
+    const seen = new Set();
+    const duplicates = hashtags.filter((h) => {
+        const lower = h.toLowerCase();
+        if (seen.has(lower)) return true;
+        seen.add(lower);
+        return false;
+    });
+    if (duplicates.length > 0) {
+        warnings.push(`Duplicate hashtags detected: ${[...new Set(duplicates)].join(", ")}`);
+    }
+    return {
+        valid: clean.length > 0,
+        warnings,
+        length: clean.length,
+        maxChars,
+    };
+};
+
+// ─── Generate platform-aware content grounded in workspace Brand Profile ─────
 export const generateSocialPost = async (
     userId,
     topic,
     platform = "linkedin",
     audience = "Founders & Tech Leaders",
     tone = "Professional",
-    postType = "text"
+    postType = "text",
+    options = {}
 ) => {
     try {
-        const userIdStr = userId?.toString();
+        const normPlatform = normalizePlatformId(platform) || "linkedin";
         let learningContext = "";
+        let brandContext = "";
         try {
-            const pastLearnings = await AILearningExample.find({ userId }).sort({ createdAt: -1 }).limit(10).lean();
+            const [pastLearnings, business] = await Promise.all([
+                AILearningExample.find({ userId }).sort({ createdAt: -1 }).limit(8).lean(),
+                Business.findOne({ $or: [{ workspaceOwnerId: String(userId) }, { userId }] })
+                    .sort({ isDefault: -1, updatedAt: -1 })
+                    .lean(),
+            ]);
             if (pastLearnings.length > 0) {
-                learningContext = "\nCRITICAL CONTEXT - PAST PERFORMANCE LEARNINGS:\n" +
-                    pastLearnings.map(l => `- [${l.sentimentScore > 50 ? "DO THIS" : "AVOID THIS"}] ${l.keyLearnings}`).join("\n");
+                learningContext = "\nPAST PERFORMANCE LEARNINGS:\n" +
+                    pastLearnings.map((l) => `- [${l.sentimentScore > 50 ? "DO THIS" : "AVOID THIS"}] ${l.keyLearnings}`).join("\n");
             }
-        } catch (e) { /* ignore */ }
+            if (business) {
+                const brandParts = [
+                    business.name ? `Brand: ${business.name}` : null,
+                    business.category ? `Industry: ${business.category}` : null,
+                    business.brandIdentity?.valueProposition ? `Value Proposition: ${business.brandIdentity.valueProposition}` : null,
+                    business.brandIdentity?.tone ? `Brand Voice: ${business.brandIdentity.tone}` : null,
+                    business.brandIdentity?.targetAudience ? `Saved Audience: ${business.brandIdentity.targetAudience}` : null,
+                    Array.isArray(business.brandIdentity?.keywords) && business.brandIdentity.keywords.length
+                        ? `Brand Keywords: ${business.brandIdentity.keywords.join(", ")}`
+                        : null,
+                    Array.isArray(business.brandIdentity?.avoidTerms) && business.brandIdentity.avoidTerms.length
+                        ? `Avoid Terms: ${business.brandIdentity.avoidTerms.join(", ")}`
+                        : null,
+                ].filter(Boolean);
+                if (brandParts.length > 0) {
+                    brandContext = "\nBRAND CONTEXT:\n" + brandParts.join("\n");
+                }
+            }
+        } catch {
+            // Optional context enrichment
+        }
 
-        const formatGuidelines = {
-            text: "Standalone high-impact thought leadership post. Emphasize crisp storytelling and line spacing.",
-            image: "This commentary introduces a visual infographic/photo. Hook the reader and highlight the core takeaway of the graphic.",
-            article: "This commentary introduces an article/link. Provide an executive summary and personal perspective on why it matters.",
-            document: "This commentary introduces a multi-page PDF presentation/slide deck. Highlight key slides and invite readers to swipe through."
-        }[postType.toLowerCase()] || "Thought leadership post.";
+        const platformGuides = {
+            youtube: "Write a high-retention YouTube video script/description: searchable opening hook, 2-sentence keyword-rich summary, key takeaways/chapters, clear CTA, and 3-5 topic hashtags. Do not promise views or invent search stats.",
+            instagram: "Write a hook-first Instagram caption with natural spacing, scannable value lines, a save/share/comment CTA, and relevant discovery hashtags at the end (under 2,200 chars).",
+            tiktok: "Write a punchy, conversational TikTok caption (under 300 chars preferred, max 2,200) optimized for search intent plus 3-5 concise niche hashtags.",
+            facebook: "Write an engaging, human Facebook Page post with a relatable opening question/story, clear takeaway, and conversation-inviting CTA.",
+            linkedin: "Write an authentic LinkedIn post with a strong line-1 hook, concise spacing, structured bullet insights, factual takeaway, discussion question CTA, and 3-5 industry hashtags (max 3,000 chars).",
+        };
 
-        const prompt = `You are a world-class LinkedIn ghostwriter and B2B thought leadership strategist.
-Create an authentic, viral, high-converting LinkedIn post based on the following:
+        const spec = PLATFORM_CATALOG[normPlatform] || PLATFORM_CATALOG.linkedin;
+        const prompt = `You are a senior digital strategist writing tailored content for ${spec.label || normPlatform}.
+Topic / Goal: ${topic}
+Tone: ${tone}
+Target Audience: ${audience || "Target customers and industry peers"}
+Post Format: ${postType}
+${options.keywords ? `Target Keywords: ${options.keywords}\n` : ""}${options.cta ? `Requested CTA: ${options.cta}\n` : ""}${brandContext}${learningContext}
 
-Topic / Core Theme: ${topic}
-Tone & Style: ${tone}
-Target Audience: ${audience || "Founders, Tech Executives, and Industry Leaders"}
-Post Format: ${postType} (${formatGuidelines})
-${learningContext}
+Platform Rules (${spec.label || normPlatform}):
+- ${platformGuides[normPlatform] || platformGuides.linkedin}
+- Maximum length: ${spec.maxTextChars || 3000} characters.
+- Do NOT fabricate statistics, fake client testimonials, fake trending volume, or promise viral reach / guaranteed views.
+- Do NOT use markdown code fences or meta commentary.
+- Start directly with the post text.`;
 
-Structure Guidelines:
-1. THE HOOK (Line 1): A provocative, scroll-stopping opening line (max 10-12 words). Make the reader click "...see more".
-2. CONTEXT / TENSION: 1-2 punchy lines breaking down the misconception or industry problem.
-3. THE INSIGHTS: 3-4 structured bullet points with clear, actionable value. Use clean bullet points (• or -).
-4. THE TAKEAWAY: A bold, memorable perspective summarizing the core lesson.
-5. THE CALL TO ACTION: A compelling, open-ended question inviting peers to share their thoughts in the comments.
-6. HASHTAGS: 3-4 relevant, high-traffic hashtags at the very bottom.
-
-Formatting Rules:
-- ABSOLUTE ZERO EMOJIS: Do NOT include ANY emojis, icons, or pictorial symbols anywhere in the post content unless explicitly requested by the user.
-- Keep paragraphs short (1-2 sentences max per paragraph) for effortless mobile reading.
-- DO NOT use markdown code fences (\`\`\`).
-- DO NOT output meta-text (e.g., "Here is your post:").
-- Start immediately with the hook.`;
-
-        const { content, modelUsed } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.75 });
-
-        // Clean any residual markdown fences if present and strip all emojis
-        const cleanedContent = stripEmojis(content.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim());
+        const { content, modelUsed } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.72 });
+        const rawClean = content.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim();
+        const cleanedContent = normPlatform === "linkedin" ? stripEmojis(rawClean) : rawClean;
+        const finalText = cleanedContent.slice(0, spec.maxTextChars || 3000);
 
         await safeLogAI({
             userId,
             actionType: "GENERATE_POST",
             prompt: topic,
-            response: cleanedContent,
+            response: finalText,
             modelUsed,
             status: "success"
         });
 
-        return cleanedContent;
+        return finalText;
     } catch (error) {
         console.error("[AI-Service] Generation failed:", error.message);
         await safeLogAI({

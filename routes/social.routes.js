@@ -3,22 +3,25 @@ import authMiddleware from "../middleware/auth.js";
 import { authorizePermissions } from "../middleware/rbac.js";
 import { PERMISSIONS } from "../lib/rbac.js";
 import { getConnectedAccounts, disconnectAccount } from "../controllers/social.controller.js";
-import { getAllPlatformCapabilities } from "../integrations/registry.js";
+import { getAllPlatformCapabilities, getCorePlatformRegistry, SUPPORTED_CORE_PLATFORM_IDS } from "../integrations/registry.js";
 import PlatformConfiguration from "../models/platformConfiguration.model.js";
 import SocialAccount from "../models/socialAccount.model.js";
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
+import { checkConnectedAccountLimit } from "../services/quota.service.js";
 
 const router = express.Router();
 
-router.get("/capabilities", authMiddleware, async (_req, res) => {
+router.get("/capabilities", authMiddleware, async (req, res) => {
     const configs = await PlatformConfiguration.find({}).lean().catch(() => []);
     const statusMap = new Map(configs.map((c) => [c.platform, c]));
-    const platforms = getAllPlatformCapabilities().map((p) => {
+    const coreSet = new Set(SUPPORTED_CORE_PLATFORM_IDS);
+    const allPlatforms = getAllPlatformCapabilities().map((p) => {
         const cfg = statusMap.get(p.platform);
         const isEnabled = cfg ? cfg.isEnabled !== false : true;
         const operationalStatus = cfg?.status || "ACTIVE";
         return {
             ...p,
+            isCoreFive: coreSet.has(p.platform),
             operationalStatus,
             isEnabled,
             allowNewConnections: isEnabled && operationalStatus !== "MAINTENANCE" && (cfg ? cfg.allowNewConnections !== false : true),
@@ -27,7 +30,13 @@ router.get("/capabilities", authMiddleware, async (_req, res) => {
             maintenanceMessage: cfg?.maintenanceMessage || cfg?.pausedReason || null,
         };
     });
-    res.json({ success: true, platforms });
+    const corePlatforms = getCorePlatformRegistry().map((cp) => {
+        const full = allPlatforms.find((p) => p.platform === cp.id);
+        return { ...cp, ...(full || {}), platform: cp.id };
+    });
+    const ownerId = resolveWorkspaceOwnerId(req.user);
+    const accountQuota = await checkConnectedAccountLimit(ownerId).catch(() => ({ allowed: true, used: 0, limit: 2 }));
+    res.json({ success: true, corePlatforms, platforms: allPlatforms, accountQuota });
 });
 
 router.get("/accounts", authMiddleware, authorizePermissions(PERMISSIONS.socialAccounts.read), getConnectedAccounts);

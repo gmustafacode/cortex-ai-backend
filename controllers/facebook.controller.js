@@ -1,11 +1,14 @@
 import axios from "axios";
 import jwt from "jsonwebtoken";
 import SocialAccount from "../models/socialAccount.model.js";
+import User from "../models/user.model.js";
 import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState } from "../services/oauthState.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
 import { assertConnectAllowed } from "../middleware/platformAccess.js";
+import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
+import { checkConnectedAccountLimit } from "../services/quota.service.js";
 
 const GRAPH_API_VERSION = process.env.FACEBOOK_API_VERSION || "v22.0";
 const GRAPH_URL = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
@@ -128,6 +131,17 @@ export const facebookCallback = async (req, res) => {
             tasks: p.tasks || [],
             encryptedAccessToken: p.access_token ? encrypt(p.access_token) : null,
         }));
+
+        const connectingUser = await User.findById(stateRecord.userId).lean();
+        const ownerId = connectingUser ? resolveWorkspaceOwnerId(connectingUser) : String(stateRecord.userId);
+        const accountCheck = await checkConnectedAccountLimit(ownerId, {
+            userId: stateRecord.userId,
+            platform: "facebook",
+            platformUserId: profileRes.data.id,
+        });
+        if (!accountCheck.allowed) {
+            return res.redirect(`${frontendUrl}/dashboard/connect?error=${encodeURIComponent(accountCheck.message || "Connected account limit reached")}`);
+        }
 
         await SocialAccount.findOneAndUpdate(
             { userId: stateRecord.userId, platform: "facebook", platformUserId: profileRes.data.id },

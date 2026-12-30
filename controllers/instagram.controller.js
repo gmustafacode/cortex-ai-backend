@@ -1,11 +1,14 @@
 import axios from "axios";
 import jwt from "jsonwebtoken";
 import SocialAccount from "../models/socialAccount.model.js";
+import User from "../models/user.model.js";
 import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState } from "../services/oauthState.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
 import { assertConnectAllowed } from "../middleware/platformAccess.js";
+import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
+import { checkConnectedAccountLimit } from "../services/quota.service.js";
 
 const AUTH_URL = "https://www.instagram.com/oauth/authorize";
 const SHORT_TOKEN_URL = "https://api.instagram.com/oauth/access_token";
@@ -120,6 +123,17 @@ export const instagramCallback = async (req, res) => {
         });
         const profile = profileRes.data || {};
         const platformUserId = String(profile.user_id || instagramUserId || profile.id);
+
+        const connectingUser = await User.findById(stateRecord.userId).lean();
+        const ownerId = connectingUser ? resolveWorkspaceOwnerId(connectingUser) : String(stateRecord.userId);
+        const accountCheck = await checkConnectedAccountLimit(ownerId, {
+            userId: stateRecord.userId,
+            platform: "instagram",
+            platformUserId,
+        });
+        if (!accountCheck.allowed) {
+            return res.redirect(`${frontendUrl}/dashboard/connect?error=${encodeURIComponent(accountCheck.message || "Connected account limit reached")}`);
+        }
 
         const account = await SocialAccount.findOneAndUpdate(
             { userId: stateRecord.userId, platform: "instagram", platformUserId },

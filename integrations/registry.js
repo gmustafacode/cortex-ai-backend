@@ -2,6 +2,9 @@ import { youtubeAdapter } from "./youtube.adapter.js";
 import { tiktokAdapter } from "./tiktok.adapter.js";
 import { threadsAdapter } from "./threads.adapter.js";
 import { EXTENDED_ADAPTER_MAP, EXTENDED_ADAPTER_SPECS } from "./extended.adapters.js";
+import { getCorePlatformRegistry, SUPPORTED_CORE_PLATFORM_IDS } from "../config/pricing.config.js";
+
+export { getCorePlatformRegistry, SUPPORTED_CORE_PLATFORM_IDS };
 
 const CAPABILITIES = {
     facebook: {

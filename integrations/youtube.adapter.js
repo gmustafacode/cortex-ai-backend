@@ -7,6 +7,9 @@ const YOUTUBE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3";
 const YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos";
 
+export const YOUTUBE_CHUNK_GRANULARITY = 256 * 1024; // Google requires multiples of 256 KB
+export const DEFAULT_YOUTUBE_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (16 * 256 KB)
+
 const cleanEnv = (val) => {
     if (typeof val !== "string") return "";
     return val.trim().replace(/^["']|["']$/g, "");
@@ -23,9 +26,69 @@ export function maskClientId(clientId) {
 }
 
 /**
+ * Parses YouTube resumable upload Range response header (e.g. "bytes=0-1048575" -> 1048576).
+ */
+export function parseRangeHeader(rangeHeader) {
+    if (!rangeHeader || typeof rangeHeader !== "string") return 0;
+    const match = rangeHeader.match(/bytes=(\d+)-(\d+)/i);
+    if (!match) return 0;
+    return Number(match[2]) + 1;
+}
+
+/**
+ * Builds official YouTube Data API v3 videos.insert metadata respecting privacy,
+ * Made for Kids, Shorts tag injection, categoryId, and scheduled publishAt rules.
+ */
+export function buildYouTubeMetadata(post = {}) {
+    const postTypeUpper = String(post.postType || "").toUpperCase();
+    const isShort = postTypeUpper === "SHORT" || postTypeUpper === "SHORTS" || Boolean(post.isShort);
+    const fallbackTitle = (post.contentText || post.content || "Cortex AI Video").split(/\r?\n/)[0].trim() || "Cortex AI Video";
+    let title = (post.title || fallbackTitle).trim().slice(0, isShort ? 91 : 100);
+    if (isShort && !/#shorts\b/i.test(title)) {
+        title = `${title} #Shorts`.slice(0, 100);
+    }
+
+    let description = (post.description || post.contentText || post.content || "").trim().slice(0, 4980);
+    if (isShort && !/#shorts\b/i.test(description)) {
+        description = description ? `${description}\n\n#Shorts` : "#Shorts";
+    }
+
+    // YouTube requires privacyStatus="private" when status.publishAt is provided
+    const hasScheduledPublishAt = Boolean(post.publishAt);
+    const privacyStatus = hasScheduledPublishAt
+        ? "private"
+        : (["public", "unlisted", "private"].includes(post.privacyStatus) ? post.privacyStatus : "public");
+
+    const tags = Array.isArray(post.tags)
+        ? post.tags.map((t) => String(t).trim().replace(/^#/, "")).filter(Boolean).slice(0, 30)
+        : [];
+    if (isShort && !tags.some((t) => t.toLowerCase() === "shorts")) {
+        tags.unshift("Shorts");
+    }
+
+    const metadata = {
+        snippet: {
+            title,
+            description: description.slice(0, 5000),
+            tags,
+            categoryId: String(post.categoryId || "22"),
+        },
+        status: {
+            privacyStatus,
+            selfDeclaredMadeForKids: Boolean(post.selfDeclaredMadeForKids),
+        },
+    };
+
+    if (hasScheduledPublishAt) {
+        metadata.status.publishAt = new Date(post.publishAt).toISOString();
+    }
+
+    return { metadata, isShort, privacyStatus };
+}
+
+/**
  * Single authoritative source for YouTube OAuth 2.0 configuration.
- * Intentionally does NOT fall back to GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
- * so Google Sign-In credentials can never silently hijack YouTube OAuth.
+ * Intentionally does NOT fall back to GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET.
  */
 export function getYouTubeOAuthConfig() {
     const clientId = cleanEnv(process.env.YOUTUBE_CLIENT_ID);
@@ -68,6 +131,8 @@ export function getYouTubeOAuthDiagnostics(overrideRedirectUri = null) {
     };
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export const youtubeAdapter = {
     platform: "youtube",
     label: "YouTube",
@@ -79,7 +144,7 @@ export const youtubeAdapter = {
         video: true,
         shorts: true,
         carousel: false,
-        scheduling: true, // via status.publishAt for private videos
+        scheduling: true,
         analytics: true,
     },
 
@@ -246,6 +311,206 @@ export const youtubeAdapter = {
         }
     },
 
+    async getPlaylists(accessToken) {
+        try {
+            const res = await axios.get(`${YOUTUBE_API_BASE}/playlists`, {
+                params: { part: "snippet,contentDetails", mine: true, maxResults: 50 },
+                headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            return (res.data?.items || []).map((pl) => ({
+                id: pl.id,
+                title: pl.snippet?.title || "Untitled Playlist",
+                itemCount: Number(pl.contentDetails?.itemCount || 0),
+            }));
+        } catch (err) {
+            if (err?.response?.status === 403) {
+                return [];
+            }
+            throw classifyProviderError("youtube", err);
+        }
+    },
+
+    async addToPlaylist({ accessToken, videoId, playlistId }) {
+        if (!videoId || !playlistId) return { added: false };
+        const res = await axios.post(
+            `${YOUTUBE_API_BASE}/playlistItems?part=snippet`,
+            {
+                snippet: {
+                    playlistId,
+                    resourceId: { kind: "youtube#video", videoId },
+                },
+            },
+            { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
+        );
+        return { added: true, playlistItemId: res.data?.id || null };
+    },
+
+    async initResumableSession({ account, accessToken, post, totalBytes, contentType = "video/mp4" }) {
+        let activeToken = account ? await this.ensureValidAccessToken(account) : accessToken;
+        const { metadata, isShort, privacyStatus } = buildYouTubeMetadata(post);
+
+        const doInit = async (token) => {
+            const initRes = await axios.post(
+                `${YOUTUBE_UPLOAD_URL}?uploadType=resumable&part=snippet,status`,
+                metadata,
+                {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Length": String(totalBytes),
+                        "X-Upload-Content-Type": contentType,
+                    },
+                    timeout: 30_000,
+                }
+            );
+            const sessionUri = initRes.headers?.location;
+            if (!sessionUri) {
+                throw new AdapterError("YouTube resumable upload URL not returned.", {
+                    code: "UPLOAD_INIT_FAILED",
+                    retryable: true,
+                });
+            }
+            return { sessionUri, metadata, isShort, privacyStatus, accessToken: token };
+        };
+
+        try {
+            return await doInit(activeToken);
+        } catch (err) {
+            if (err?.response?.status === 401 && account) {
+                const refreshed = await this.refreshAccessToken(account);
+                return doInit(refreshed.accessToken);
+            }
+            throw classifyProviderError("youtube", err);
+        }
+    },
+
+    async probeResumableOffset({ sessionUri, totalBytes, accessToken }) {
+        try {
+            const res = await axios.put(sessionUri, null, {
+                headers: {
+                    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+                    "Content-Length": "0",
+                    "Content-Range": `bytes */${totalBytes}`,
+                },
+                validateStatus: (s) => (s >= 200 && s < 300) || s === 308,
+                timeout: 20_000,
+            });
+            if (res.status === 200 || res.status === 201) {
+                return { completed: true, uploadedBytes: totalBytes, data: res.data };
+            }
+            return { completed: false, uploadedBytes: parseRangeHeader(res.headers?.range) };
+        } catch (err) {
+            if (err?.response?.status === 404 || err?.response?.status === 410) {
+                throw new AdapterError("YouTube resumable upload session expired. Please restart the upload.", {
+                    code: "UPLOAD_SESSION_EXPIRED",
+                    status: 410,
+                    retryable: false,
+                    needsAction: true,
+                });
+            }
+            throw classifyProviderError("youtube", err);
+        }
+    },
+
+    async uploadResumableChunk({ sessionUri, chunk, start, end, totalBytes, contentType = "video/mp4", accessToken }) {
+        const res = await axios.put(sessionUri, chunk, {
+            headers: {
+                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+                "Content-Type": contentType,
+                "Content-Length": String(chunk.length),
+                "Content-Range": `bytes ${start}-${end}/${totalBytes}`,
+            },
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
+            validateStatus: (s) => (s >= 200 && s < 300) || s === 308,
+            timeout: 120_000,
+        });
+
+        if (res.status === 308) {
+            const ackBytes = parseRangeHeader(res.headers?.range);
+            return { completed: false, uploadedBytes: ackBytes > start ? ackBytes : end + 1 };
+        }
+        return { completed: true, uploadedBytes: totalBytes, data: res.data };
+    },
+
+    async uploadResumableChunks({
+        sessionUri,
+        videoBuffer,
+        contentType = "video/mp4",
+        accessToken,
+        chunkSize = DEFAULT_YOUTUBE_CHUNK_SIZE,
+        maxRetriesPerChunk = 4,
+        onProgress,
+        httpClient,
+    }) {
+        const totalBytes = videoBuffer.length;
+        const safeChunkSize = Math.max(
+            YOUTUBE_CHUNK_GRANULARITY,
+            Math.floor(chunkSize / YOUTUBE_CHUNK_GRANULARITY) * YOUTUBE_CHUNK_GRANULARITY
+        );
+        const sendChunk = httpClient?.uploadChunk || this.uploadResumableChunk.bind(this);
+        const probeOffset = httpClient?.probeOffset || this.probeResumableOffset.bind(this);
+
+        let offset = 0;
+        let finalData = null;
+
+        while (offset < totalBytes) {
+            const end = Math.min(totalBytes - 1, offset + safeChunkSize - 1);
+            const chunk = videoBuffer.subarray(offset, end + 1);
+            let attempt = 0;
+            let chunkDone = false;
+
+            while (!chunkDone) {
+                try {
+                    const step = await sendChunk({
+                        sessionUri,
+                        chunk,
+                        start: offset,
+                        end,
+                        totalBytes,
+                        contentType,
+                        accessToken,
+                    });
+                    if (step.completed) {
+                        finalData = step.data;
+                        offset = totalBytes;
+                    } else {
+                        offset = step.uploadedBytes;
+                    }
+                    if (typeof onProgress === "function") {
+                        onProgress({
+                            uploadedBytes: offset,
+                            totalBytes,
+                            percent: Math.round((offset / totalBytes) * 100),
+                        });
+                    }
+                    chunkDone = true;
+                } catch (err) {
+                    const status = err?.response?.status;
+                    const transient = !status || status === 429 || status >= 500 || err?.code === "ECONNRESET" || err?.code === "ETIMEDOUT";
+                    attempt += 1;
+                    if (!transient || attempt > maxRetriesPerChunk) {
+                        throw err;
+                    }
+                    // Exponential backoff with jitter before probing server offset
+                    const backoffMs = Math.min(15_000, 500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 250);
+                    await sleep(backoffMs);
+                    const probe = await probeOffset({ sessionUri, totalBytes, accessToken });
+                    if (probe.completed) {
+                        finalData = probe.data;
+                        offset = totalBytes;
+                        chunkDone = true;
+                    } else if (probe.uploadedBytes > offset) {
+                        offset = probe.uploadedBytes;
+                        chunkDone = true;
+                    }
+                }
+            }
+        }
+
+        return finalData;
+    },
+
     validateMedia(post) {
         if (post.videoBuffer && Buffer.isBuffer(post.videoBuffer) && post.videoBuffer.length > 0) {
             return { mediaUrl: post.mediaUrl || null, videoBuffer: post.videoBuffer, contentType: post.contentType || "video/mp4" };
@@ -269,110 +534,55 @@ export const youtubeAdapter = {
             let videoBuffer = inlineBuffer;
             let contentType = inlineType || "video/mp4";
             if (!videoBuffer) {
-                const mediaRes = await axios.get(mediaUrl, { responseType: "arraybuffer", timeout: 120000 });
+                const mediaRes = await axios.get(mediaUrl, { responseType: "arraybuffer", timeout: 180_000, maxContentLength: Infinity });
                 videoBuffer = Buffer.from(mediaRes.data);
                 contentType = mediaRes.headers["content-type"] || "video/mp4";
             }
 
-            const postTypeUpper = String(post.postType || "").toUpperCase();
-            const isShort = postTypeUpper === "SHORT" || postTypeUpper === "SHORTS" || Boolean(post.isShort);
-            const fallbackTitle = (post.contentText || post.content || "Cortex AI Video").split(/\r?\n/)[0].trim() || "Cortex AI Video";
-            let title = (post.title || fallbackTitle).trim().slice(0, isShort ? 91 : 100);
-            if (isShort && !/#shorts\b/i.test(title)) {
-                title = `${title} #Shorts`.slice(0, 100);
-            }
+            const session = await this.initResumableSession({
+                account,
+                accessToken: activeToken,
+                post,
+                totalBytes: videoBuffer.length,
+                contentType,
+            });
+            activeToken = session.accessToken;
 
-            let description = (post.description || post.contentText || post.content || "").trim().slice(0, 4980);
-            if (isShort && !/#shorts\b/i.test(description)) {
-                description = description ? `${description}\n\n#Shorts` : "#Shorts";
-            }
-
-            // YouTube requires privacyStatus="private" when status.publishAt is provided
-            const hasScheduledPublishAt = Boolean(post.publishAt);
-            const privacyStatus = hasScheduledPublishAt
-                ? "private"
-                : (["public", "unlisted", "private"].includes(post.privacyStatus) ? post.privacyStatus : "public");
-
-            const tags = Array.isArray(post.tags)
-                ? post.tags.map((t) => String(t).trim().replace(/^#/, "")).filter(Boolean).slice(0, 30)
-                : [];
-            if (isShort && !tags.some((t) => t.toLowerCase() === "shorts")) {
-                tags.unshift("Shorts");
-            }
-
-            const metadata = {
-                snippet: {
-                    title,
-                    description: description.slice(0, 5000),
-                    tags,
-                    categoryId: String(post.categoryId || "22"),
-                },
-                status: {
-                    privacyStatus,
-                    selfDeclaredMadeForKids: false,
-                },
-            };
-
-            if (hasScheduledPublishAt) {
-                metadata.status.publishAt = new Date(post.publishAt).toISOString();
-            }
-
-            const performUpload = async (token) => {
-                const initRes = await axios.post(
-                    `${YOUTUBE_UPLOAD_URL}?uploadType=resumable&part=snippet,status`,
-                    metadata,
-                    {
-                        headers: {
-                            Authorization: `Bearer ${token}`,
-                            "Content-Type": "application/json; charset=UTF-8",
-                            "X-Upload-Content-Length": String(videoBuffer.length),
-                            "X-Upload-Content-Type": contentType,
-                        },
-                    }
-                );
-
-                const uploadLocation = initRes.headers.location;
-                if (!uploadLocation) {
-                    throw new AdapterError("YouTube resumable upload URL not returned.", {
-                        code: "UPLOAD_INIT_FAILED",
-                        retryable: true,
-                    });
-                }
-
-                return axios.put(uploadLocation, videoBuffer, {
-                    headers: {
-                        "Content-Type": contentType,
-                        "Content-Length": String(videoBuffer.length),
-                    },
-                    maxBodyLength: Infinity,
-                    maxContentLength: Infinity,
-                    timeout: 300000,
-                });
-            };
-
-            let uploadRes;
+            let uploadData;
             try {
-                uploadRes = await performUpload(activeToken);
+                uploadData = await this.uploadResumableChunks({
+                    sessionUri: session.sessionUri,
+                    videoBuffer,
+                    contentType,
+                    accessToken: activeToken,
+                    onProgress: post.onProgress,
+                });
             } catch (uploadErr) {
                 if (uploadErr?.response?.status === 401 && account) {
                     const refreshed = await this.refreshAccessToken(account);
                     activeToken = refreshed.accessToken;
-                    uploadRes = await performUpload(activeToken);
+                    uploadData = await this.uploadResumableChunks({
+                        sessionUri: session.sessionUri,
+                        videoBuffer,
+                        contentType,
+                        accessToken: activeToken,
+                        onProgress: post.onProgress,
+                    });
                 } else {
                     throw uploadErr;
                 }
             }
 
-            const videoId = uploadRes.data?.id;
+            const videoId = uploadData?.id;
             let thumbnailResult = {};
-            if (videoId && (post.thumbnailBuffer || post.thumbnailUrl)) {
+            if (videoId && (post.thumbnailBuffer || post.thumbnailUrl || post.coverUrl)) {
                 try {
                     thumbnailResult = await this.setThumbnail({
                         accessToken: activeToken,
                         videoId,
                         thumbnailBuffer: post.thumbnailBuffer,
                         thumbnailContentType: post.thumbnailContentType,
-                        thumbnailUrl: post.thumbnailUrl,
+                        thumbnailUrl: post.thumbnailUrl || post.coverUrl,
                     });
                 } catch (thumbErr) {
                     thumbnailResult = {
@@ -385,17 +595,35 @@ export const youtubeAdapter = {
                 }
             }
 
+            let playlistResult = {};
+            if (videoId && post.playlistId) {
+                try {
+                    playlistResult = await this.addToPlaylist({
+                        accessToken: activeToken,
+                        videoId,
+                        playlistId: post.playlistId,
+                    });
+                } catch (plErr) {
+                    playlistResult = {
+                        playlistAdded: false,
+                        playlistError: plErr?.response?.data?.error?.message || plErr?.message || "Failed to add video to playlist (may require youtube write scope).",
+                    };
+                }
+            }
+
             return {
                 id: videoId,
-                isShort,
-                privacyStatus,
+                isShort: session.isShort,
+                privacyStatus: session.privacyStatus,
                 url: videoId
-                    ? (isShort ? `https://www.youtube.com/shorts/${videoId}` : `https://www.youtube.com/watch?v=${videoId}`)
+                    ? (session.isShort ? `https://www.youtube.com/shorts/${videoId}` : `https://www.youtube.com/watch?v=${videoId}`)
                     : null,
                 ...thumbnailResult,
-                raw: uploadRes.data,
+                ...playlistResult,
+                raw: uploadData,
             };
         } catch (err) {
+            if (err instanceof AdapterError) throw err;
             throw classifyProviderError("youtube", err);
         }
     },
@@ -405,7 +633,7 @@ export const youtubeAdapter = {
         let contentType = thumbnailContentType || "image/jpeg";
 
         if (!buffer && thumbnailUrl) {
-            const imgRes = await axios.get(thumbnailUrl, { responseType: "arraybuffer", timeout: 30000 });
+            const imgRes = await axios.get(thumbnailUrl, { responseType: "arraybuffer", timeout: 30_000 });
             buffer = Buffer.from(imgRes.data);
             contentType = imgRes.headers?.["content-type"] || "image/jpeg";
         }
@@ -432,7 +660,7 @@ export const youtubeAdapter = {
                 },
                 maxBodyLength: Infinity,
                 maxContentLength: Infinity,
-                timeout: 60000,
+                timeout: 60_000,
             }
         );
 

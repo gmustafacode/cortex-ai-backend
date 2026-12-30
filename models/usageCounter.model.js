@@ -3,13 +3,14 @@ import mongoose from "mongoose";
 const usageCounterSchema = new mongoose.Schema(
     {
         workspaceOwnerId: { type: String, required: true, index: true },
-        periodKey: { type: String, required: true }, // e.g. "2026-12"
+        periodKey: { type: String, required: true }, // e.g. "2026-12-30", "2026-W53", "cycle:2026-12-01", "year:2026"
         metric: {
             type: String,
             required: true,
-            enum: ["ai_calls", "posts_published", "media_bytes", "api_calls"],
+            index: true,
         },
         count: { type: Number, default: 0, min: 0 },
+        reserved: { type: Number, default: 0, min: 0 },
     },
     { timestamps: true }
 );

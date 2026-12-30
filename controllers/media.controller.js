@@ -163,10 +163,18 @@ export const uploadMedia = async (req, res) => {
  */
 export const cleanupTemporaryMedia = async (req, res) => {
     try {
-        const { publicId } = req.params;
+        const rawPublicId = decodeURIComponent(req.params.publicId || "").trim();
         const { resourceType = "image" } = req.query;
+        const safeResourceType = ["image", "video", "raw"].includes(String(resourceType)) ? String(resourceType) : "image";
 
-        const success = await deleteTemporaryMedia(publicId, resourceType);
+        if (!rawPublicId || (!rawPublicId.startsWith("socialsync_temp/") && !rawPublicId.startsWith(`cortex_temp_${req.userId}/`))) {
+            return res.status(403).json({
+                success: false,
+                message: "Only temporary uploaded assets may be cleaned up via this endpoint.",
+            });
+        }
+
+        const success = await deleteTemporaryMedia(rawPublicId, safeResourceType);
         res.status(200).json({ success, message: "Temporary media cleaned up" });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });

@@ -1,9 +1,11 @@
 import SocialAccount from "../models/socialAccount.model.js";
+import User from "../models/user.model.js";
 import { encrypt } from "../utils/encryption.js";
 import { createOAuthState, consumeOAuthState, generatePKCE } from "../services/oauthState.service.js";
 import { getAdapter } from "../integrations/registry.js";
 import { resolveAccountAccessToken } from "../integrations/adapter.interface.js";
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
+import { checkConnectedAccountLimit } from "../services/quota.service.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
 import { assertConnectAllowed } from "../middleware/platformAccess.js";
@@ -95,6 +97,17 @@ export function buildOAuthHandlers(platform) {
             const expiresAt = tokenData.expires_in
                 ? new Date(Date.now() + Number(tokenData.expires_in) * 1000)
                 : null;
+
+            const connectingUser = await User.findById(stateRecord.userId).lean();
+            const ownerId = connectingUser ? resolveWorkspaceOwnerId(connectingUser) : String(stateRecord.userId);
+            const accountCheck = await checkConnectedAccountLimit(ownerId, {
+                userId: stateRecord.userId,
+                platform,
+                platformUserId: profile.platformUserId,
+            });
+            if (!accountCheck.allowed) {
+                return res.redirect(`${frontendUrl}/dashboard/connect?error=${encodeURIComponent(accountCheck.message || "Connected account limit reached")}`);
+            }
 
             await SocialAccount.findOneAndUpdate(
                 { userId: stateRecord.userId, platform, platformUserId: profile.platformUserId },

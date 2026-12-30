@@ -88,7 +88,35 @@ export const deleteTemporaryMedia = async (publicId, resourceType = "image") => 
     }
 };
 
+export const generateSignedUploadParams = ({ folder = "socialsync_temp", resourceType = "auto", publicId = null } = {}) => {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
+    const apiKey = process.env.CLOUDINARY_API_KEY?.trim();
+    const apiSecret = process.env.CLOUDINARY_API_SECRET?.trim();
+    if (!cloudName || !apiKey || !apiSecret) {
+        const err = new Error("Cloudinary direct upload credentials are not configured.");
+        err.status = 503;
+        throw err;
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const paramsToSign = { folder, timestamp };
+    if (publicId) paramsToSign.public_id = publicId;
+
+    const signature = cloudinary.utils.api_sign_request(paramsToSign, apiSecret);
+    return {
+        cloudName,
+        apiKey,
+        timestamp,
+        signature,
+        folder,
+        publicId: publicId || undefined,
+        resourceType,
+        uploadUrl: `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`,
+    };
+};
+
 export default {
     uploadTemporaryMedia,
-    deleteTemporaryMedia
+    deleteTemporaryMedia,
+    generateSignedUploadParams,
 };

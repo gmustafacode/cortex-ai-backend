@@ -6,7 +6,7 @@ import { verifyPlatformAccess } from "../middleware/platformAccess.js";
 import { PERMISSIONS, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { buildOAuthHandlers } from "../controllers/adapterOAuth.controller.js";
 import { publishPost } from "../services/posting.service.js";
-import { consumeQuota } from "../services/quota.service.js";
+import { reservePostCredit, commitPostCredit, releasePostCredit } from "../services/quota.service.js";
 import { youtubeAdapter } from "../integrations/youtube.adapter.js";
 import Post from "../models/post.model.js";
 
@@ -63,17 +63,18 @@ router.post(
         { name: "thumbnail", maxCount: 1 },
     ]),
     async (req, res) => {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const jobId = `ytdirect:${ownerId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        const quota = await reservePostCredit({ workspaceOwnerId: ownerId, userId: req.user._id, jobId, destinationCount: 1, source: "composer" });
+        if (!quota.allowed) {
+            return res.status(402).json({
+                success: false,
+                code: "QUOTA_EXCEEDED",
+                window: quota.window,
+                message: `Publishing limit reached (${quota.window || "monthly"}: ${quota.used}/${quota.limit}).`,
+            });
+        }
         try {
-            const ownerId = resolveWorkspaceOwnerId(req.user);
-            const quota = await consumeQuota(ownerId, "posts_published", 1);
-            if (!quota.allowed) {
-                return res.status(402).json({
-                    success: false,
-                    code: "QUOTA_EXCEEDED",
-                    message: `Monthly publishing limit reached (${quota.used}/${quota.limit}).`,
-                });
-            }
-
             const body = req.body || {};
             const parsedTags = Array.isArray(body.tags)
                 ? body.tags
@@ -99,6 +100,7 @@ router.post(
             };
 
             const result = await publishPost(postPayload);
+            await commitPostCredit({ workspaceOwnerId: ownerId, jobId, destinationCount: 1, publishedCount: 1 });
 
             await Post.create({
                 userId: req.user._id,
@@ -116,6 +118,7 @@ router.post(
 
             res.json({ success: true, platform: "youtube", postId: result?.id, url: result?.url, result });
         } catch (err) {
+            await releasePostCredit({ workspaceOwnerId: ownerId, jobId, reason: err.message }).catch(() => {});
             res.status(err.status || 500).json({ success: false, code: err.code, message: err.message });
         }
     }

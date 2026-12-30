@@ -1,9 +1,53 @@
 import axios from "axios";
-import { AdapterError, classifyProviderError, resolveAccountRefreshToken } from "./adapter.interface.js";
+import { AdapterError, classifyProviderError, resolveAccountAccessToken, resolveAccountRefreshToken } from "./adapter.interface.js";
+import { encrypt } from "../utils/encryption.js";
+import { mapTikTokPrivacy } from "../utils/platformCatalog.js";
 
 const TIKTOK_AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/";
 const TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
 const TIKTOK_API_BASE = "https://open.tiktokapis.com/v2";
+
+export const TIKTOK_MIN_CHUNK_SIZE = 5 * 1024 * 1024;
+export const TIKTOK_MAX_CHUNK_SIZE = 64 * 1024 * 1024;
+
+export function buildTikTokVideoInitPayload(post = {}, { source = "PULL_FROM_URL", mediaUrl = null, videoSize = 0, chunkSize = 10 * 1024 * 1024 } = {}) {
+    const postInfo = {
+        title: (post.contentText || post.title || "").slice(0, 2200),
+        privacy_level: mapTikTokPrivacy(post.privacyStatus),
+        disable_duet: Boolean(post.disableDuet),
+        disable_comment: Boolean(post.disableComment),
+        disable_stitch: Boolean(post.disableStitch),
+    };
+    if (typeof post.coverTimestampMs === "number" && post.coverTimestampMs > 0) {
+        postInfo.video_cover_timestamp_ms = Math.round(post.coverTimestampMs);
+    }
+
+    if (source === "FILE_UPLOAD") {
+        const sizeNum = Number(videoSize) || 0;
+        const requestedChunk = Number(chunkSize) || 10 * 1024 * 1024;
+        const safeChunk = sizeNum > 0 && sizeNum <= TIKTOK_MIN_CHUNK_SIZE
+            ? sizeNum
+            : Math.min(sizeNum || requestedChunk, Math.max(TIKTOK_MIN_CHUNK_SIZE, Math.min(requestedChunk, TIKTOK_MAX_CHUNK_SIZE)));
+        const totalChunkCount = Math.max(1, Math.floor((sizeNum || safeChunk) / safeChunk));
+        return {
+            post_info: postInfo,
+            source_info: {
+                source: "FILE_UPLOAD",
+                video_size: sizeNum,
+                chunk_size: safeChunk,
+                total_chunk_count: totalChunkCount,
+            },
+        };
+    }
+
+    return {
+        post_info: postInfo,
+        source_info: {
+            source: "PULL_FROM_URL",
+            video_url: mediaUrl,
+        },
+    };
+}
 
 export const tiktokAdapter = {
     platform: "tiktok",
@@ -16,7 +60,7 @@ export const tiktokAdapter = {
         video: true,
         shorts: true,
         carousel: false,
-        scheduling: false, // handled by Cortex AI scheduler
+        scheduling: false,
         analytics: true,
     },
 
@@ -81,14 +125,47 @@ export const tiktokAdapter = {
                 }),
                 { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
             );
+            const nextAccess = res.data.access_token;
+            const nextRefresh = res.data.refresh_token || refreshToken;
+            const expiresIn = Number(res.data.expires_in || 86400);
+            if (account && typeof account.updateOne === "function" && nextAccess) {
+                const encryptedAccessToken = encrypt(nextAccess);
+                const encryptedRefreshToken = encrypt(nextRefresh);
+                const tokenExpiresAt = new Date(Date.now() + expiresIn * 1000);
+                await account.updateOne({
+                    $set: {
+                        encryptedAccessToken,
+                        encryptedRefreshToken,
+                        accessToken: null,
+                        refreshToken: null,
+                        tokenExpiresAt,
+                        status: "active",
+                        lastHealthStatus: "healthy",
+                        lastHealthCheckAt: new Date(),
+                    },
+                });
+                account.encryptedAccessToken = encryptedAccessToken;
+                account.encryptedRefreshToken = encryptedRefreshToken;
+                account.tokenExpiresAt = tokenExpiresAt;
+            }
             return {
-                accessToken: res.data.access_token,
-                refreshToken: res.data.refresh_token || refreshToken,
-                expiresIn: res.data.expires_in || 86400,
+                accessToken: nextAccess,
+                refreshToken: nextRefresh,
+                expiresIn,
             };
         } catch (err) {
             throw classifyProviderError("tiktok", err);
         }
+    },
+
+    async ensureValidAccessToken(account) {
+        const current = resolveAccountAccessToken(account);
+        const expiresAt = account?.tokenExpiresAt ? new Date(account.tokenExpiresAt).getTime() : 0;
+        if (current && !(expiresAt > 0 && expiresAt <= Date.now() + 60_000)) {
+            return current;
+        }
+        const refreshed = await this.refreshAccessToken(account);
+        return refreshed.accessToken;
     },
 
     async getProfile(accessToken) {
@@ -112,10 +189,47 @@ export const tiktokAdapter = {
         }
     },
 
+    async initFileUpload({ account, accessToken, post, totalBytes, chunkSize = 10 * 1024 * 1024 }) {
+        let token = account ? await this.ensureValidAccessToken(account) : accessToken;
+        const payload = buildTikTokVideoInitPayload(post, {
+            source: "FILE_UPLOAD",
+            videoSize: totalBytes,
+            chunkSize,
+        });
+        try {
+            const res = await axios.post(`${TIKTOK_API_BASE}/post/publish/video/init/`, payload, {
+                headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            });
+            return {
+                publishId: res.data?.data?.publish_id || null,
+                uploadUrl: res.data?.data?.upload_url || null,
+                chunkSize: payload.source_info.chunk_size,
+                totalChunkCount: payload.source_info.total_chunk_count,
+                raw: res.data,
+            };
+        } catch (err) {
+            if (err?.response?.status === 401 && account) {
+                const refreshed = await this.refreshAccessToken(account);
+                token = refreshed.accessToken;
+                const retry = await axios.post(`${TIKTOK_API_BASE}/post/publish/video/init/`, payload, {
+                    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+                });
+                return {
+                    publishId: retry.data?.data?.publish_id || null,
+                    uploadUrl: retry.data?.data?.upload_url || null,
+                    chunkSize: payload.source_info.chunk_size,
+                    totalChunkCount: payload.source_info.total_chunk_count,
+                    raw: retry.data,
+                };
+            }
+            throw classifyProviderError("tiktok", err);
+        }
+    },
+
     validateMedia(post) {
         const mediaUrl = post.mediaUrl || post.mediaUrls?.[0];
         if (!mediaUrl) {
-            throw new AdapterError("TikTok requires a public video or image URL (PULL_FROM_URL).", {
+            throw new AdapterError("TikTok requires a public video or image URL (PULL_FROM_URL) or direct FILE_UPLOAD session.", {
                 code: "MEDIA_INVALID",
                 status: 400,
                 needsAction: true,
@@ -124,52 +238,53 @@ export const tiktokAdapter = {
         return { mediaUrl };
     },
 
-    async publish({ post, accessToken }) {
+    async publish({ account, post, accessToken }) {
         const { mediaUrl } = this.validateMedia(post);
         const isImage = String(post.postType || "").toUpperCase() === "IMAGE";
-        try {
+        let activeToken = account ? await this.ensureValidAccessToken(account) : accessToken;
+
+        const execute = async (token) => {
             if (isImage) {
+                const photoUrls = Array.isArray(post.mediaUrls) && post.mediaUrls.length > 0
+                    ? post.mediaUrls.filter(Boolean)
+                    : [mediaUrl];
                 const res = await axios.post(
                     `${TIKTOK_API_BASE}/post/publish/content/init/`,
                     {
                         post_info: {
                             title: (post.title || post.contentText || "").slice(0, 90),
                             description: (post.contentText || "").slice(0, 4000),
-                            privacy_level: post.privacyStatus === "public" ? "PUBLIC_TO_EVERYONE" : "SELF_ONLY",
+                            privacy_level: mapTikTokPrivacy(post.privacyStatus),
+                            disable_comment: Boolean(post.disableComment),
                         },
                         source_info: {
                             source: "PULL_FROM_URL",
                             photo_cover_index: 0,
-                            photo_images: [mediaUrl],
+                            photo_images: photoUrls,
                         },
                         post_mode: "DIRECT_POST",
                         media_type: "PHOTO",
                     },
-                    { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
+                    { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } }
                 );
                 return { id: res.data?.data?.publish_id || null, raw: res.data };
             }
 
-            // Video Direct Post via PULL_FROM_URL (domain must be verified in TikTok Developer Portal)
-            const res = await axios.post(
-                `${TIKTOK_API_BASE}/post/publish/video/init/`,
-                {
-                    post_info: {
-                        title: (post.contentText || post.title || "").slice(0, 2200),
-                        privacy_level: post.privacyStatus === "public" ? "PUBLIC_TO_EVERYONE" : "SELF_ONLY",
-                        disable_duet: false,
-                        disable_comment: false,
-                        disable_stitch: false,
-                    },
-                    source_info: {
-                        source: "PULL_FROM_URL",
-                        video_url: mediaUrl,
-                    },
-                },
-                { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } }
-            );
+            const payload = buildTikTokVideoInitPayload(post, { source: "PULL_FROM_URL", mediaUrl });
+            const res = await axios.post(`${TIKTOK_API_BASE}/post/publish/video/init/`, payload, {
+                headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            });
             return { id: res.data?.data?.publish_id || null, raw: res.data };
+        };
+
+        try {
+            return await execute(activeToken);
         } catch (err) {
+            if (err?.response?.status === 401 && account) {
+                const refreshed = await this.refreshAccessToken(account);
+                activeToken = refreshed.accessToken;
+                return execute(activeToken);
+            }
             throw classifyProviderError("tiktok", err);
         }
     },

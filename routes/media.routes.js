@@ -12,11 +12,28 @@ import {
 
 const router = express.Router();
 
+const ALLOWED_MEDIA_MIMES = new Set([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/x-msvideo",
+    "video/x-matroska",
+    "application/pdf",
+]);
+
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
-        fileSize: 1024 * 1024 * 100 // 100MB limit for media
-    }
+        fileSize: 1024 * 1024 * 100 // 100MB limit for legacy multipart upload; larger videos use direct/chunked /api/uploads
+    },
+    fileFilter: (_req, file, cb) => {
+        if (!file.mimetype || ALLOWED_MEDIA_MIMES.has(file.mimetype)) return cb(null, true);
+        return cb(new Error(`Unsupported media MIME type: ${file.mimetype}`));
+    },
 });
 
 // Media search endpoints

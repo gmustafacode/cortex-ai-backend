@@ -30,6 +30,7 @@ import workspaceRoutes from "./routes/workspace.routes.js";
 import businessRoutes from "./routes/business.routes.js";
 import mediaRoutes from "./routes/media.routes.js";
 import mediaLibraryRoutes from "./routes/mediaLibrary.routes.js";
+import uploadRoutes from "./routes/upload.routes.js";
 import templateRoutes from "./routes/template.routes.js";
 import campaignRoutes from "./routes/campaign.routes.js";
 import inboxRoutes from "./routes/inbox.routes.js";
@@ -65,6 +66,7 @@ import adsManagerRoutes from "./routes/adsManager.routes.js";
 import metaAdsRoutes from "./routes/metaAds.routes.js";
 import googleAdsRoutes from "./routes/googleAds.routes.js";
 import tiktokAdsRoutes from "./routes/tiktokAds.routes.js";
+import linkedinAdsRoutes from "./routes/linkedinAds.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -198,6 +200,7 @@ export function createApp() {
     app.use("/api/analytics", analyticsRoutes);
     app.use("/api/preferences", preferenceRoutes);
     app.use("/api/media", mediaRoutes);
+    app.use("/api/uploads", uploadRoutes);
     app.use("/api/media-library", mediaLibraryRoutes);
     app.use("/api/workspace", workspaceRoutes);
     app.use("/api/businesses", businessRoutes);
@@ -228,6 +231,7 @@ export function createApp() {
     app.use("/api/ads/meta", metaAdsRoutes);
     app.use("/api/ads/google", googleAdsRoutes);
     app.use("/api/ads/tiktok", tiktokAdsRoutes);
+    app.use("/api/ads/linkedin", linkedinAdsRoutes);
     app.use("/api/ads", adAccountsRoutes);
     app.use("/api/ads", adsManagerRoutes);
     app.use("/api/super-admin", adminRoutes);

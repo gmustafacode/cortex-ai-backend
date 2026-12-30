@@ -3,6 +3,7 @@ import TeamMember from "../models/teamMember.model.js";
 import { ROLES, isPlatformRole, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { validateRoleAssignment } from "../middleware/rbac.js";
 import { logAudit } from "../services/audit.service.js";
+import { checkTeamSeatLimit } from "../services/quota.service.js";
 
 function resolveTargetWorkspace(req) {
     const me = req.user;
@@ -47,7 +48,8 @@ export const getTeamMembers = async (req, res) => {
             });
         }
 
-        res.status(200).json({ success: true, workspaceOwner: ownerId, members });
+        const seatInfo = await checkTeamSeatLimit(ownerId).catch(() => ({ used: members.length, limit: null }));
+        res.status(200).json({ success: true, workspaceOwner: ownerId, members, seatQuota: { used: seatInfo.used ?? members.length, limit: seatInfo.limit ?? null } });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -68,6 +70,17 @@ export const inviteTeamMember = async (req, res) => {
         if (!ownerUser) return res.status(404).json({ success: false, message: "Workspace not found" });
         if (email === ownerUser.email) {
             return res.status(400).json({ success: false, message: "The workspace owner is already a member." });
+        }
+
+        const seatCheck = await checkTeamSeatLimit(ownerId, { email });
+        if (!seatCheck.allowed) {
+            return res.status(402).json({
+                success: false,
+                code: seatCheck.code,
+                used: seatCheck.used,
+                limit: seatCheck.limit,
+                message: seatCheck.message,
+            });
         }
 
         const targetUser = await User.findOne({ email });

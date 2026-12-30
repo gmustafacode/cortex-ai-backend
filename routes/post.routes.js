@@ -14,6 +14,9 @@ import { getAllPlatformCapabilities } from "../integrations/registry.js";
 import { hashToken } from "../utils/encryption.js";
 import { envConfig } from "../config/env.js";
 import { logAudit } from "../services/audit.service.js";
+import { syncParentPostStatus } from "../services/scheduler.service.js";
+import { releasePostCredit } from "../services/quota.service.js";
+import { isValidTimeZone, parseScheduledDateTime } from "../utils/timezone.js";
 import {
     createPost,
     getPosts,
@@ -73,10 +76,15 @@ router.post("/bulk-import", authMiddleware, authorizePermissions(PERMISSIONS.con
                 errors.push({ row: i + 1, error: "contentText is required" });
                 continue;
             }
-            const scheduledAt = raw.scheduledAt ? new Date(raw.scheduledAt) : new Date(Date.now() + 60 * 60 * 1000);
-            if (Number.isNaN(scheduledAt.getTime())) {
-                errors.push({ row: i + 1, error: `Invalid scheduledAt "${raw.scheduledAt}"` });
-                continue;
+            const tz = raw.timezone && isValidTimeZone(raw.timezone) ? String(raw.timezone).trim() : "UTC";
+            let scheduledAt = new Date(Date.now() + 60 * 60 * 1000);
+            if (raw.scheduledAt) {
+                try {
+                    scheduledAt = parseScheduledDateTime(raw.scheduledAt, tz).utcDate;
+                } catch (e) {
+                    errors.push({ row: i + 1, error: e.message });
+                    continue;
+                }
             }
             const doc = await ScheduledPost.create({
                 userId: req.user._id,
@@ -88,7 +96,7 @@ router.post("/bulk-import", authMiddleware, authorizePermissions(PERMISSIONS.con
                 linkUrl: raw.linkUrl || null,
                 title: raw.title || null,
                 scheduledAt,
-                timezone: raw.timezone || "UTC",
+                timezone: tz,
                 status: "awaiting_approval",
                 approvalStatus: "pending",
                 isAiGenerated: Boolean(raw.isAiGenerated),
@@ -148,17 +156,26 @@ router.patch("/scheduled/:id/approve", authMiddleware, authorizePermissions(PERM
 router.patch("/scheduled/:id/reschedule", authMiddleware, authorizePermissions(PERMISSIONS.content.schedule), async (req, res) => {
     try {
         const ownerId = resolveWorkspaceOwnerId(req.user);
-        const newDate = new Date(req.body.scheduledAt);
-        if (Number.isNaN(newDate.getTime())) return res.status(400).json({ success: false, message: "Valid scheduledAt date required." });
         const post = await ScheduledPost.findOne({ _id: req.params.id, $or: [{ workspaceOwnerId: ownerId }, { userId: req.user._id }] });
         if (!post) return res.status(404).json({ success: false, message: "Scheduled post not found." });
+        if (post.status === "published") return res.status(409).json({ success: false, message: "Published posts cannot be rescheduled." });
+        const tz = req.body.timezone ? String(req.body.timezone).trim() : (post.timezone || "UTC");
+        if (!isValidTimeZone(tz)) return res.status(400).json({ success: false, message: `Invalid timezone "${tz}".` });
+        let newDate;
+        try {
+            newDate = parseScheduledDateTime(req.body.scheduledAt, tz).utcDate;
+        } catch (tzErr) {
+            return res.status(400).json({ success: false, message: tzErr.message });
+        }
         post.scheduledAt = newDate;
-        if (req.body.timezone) post.timezone = String(req.body.timezone);
-        if (post.status === "failed" || post.status === "cancelled" || post.status === "needs_action") {
+        post.timezone = tz;
+        post.nextRetryAt = null;
+        if (post.status === "failed" || post.status === "cancelled" || post.status === "needs_action" || post.status === "retrying") {
             post.status = post.isAiGenerated && post.approvalStatus !== "approved" ? "awaiting_approval" : "scheduled";
         }
-        post.publishLogs.push({ event: "rescheduled", detail: `Moved to ${newDate.toISOString()}` });
+        post.publishLogs.push({ event: "rescheduled", detail: `Moved to ${newDate.toISOString()} (${tz})` });
         await post.save();
+        if (post.postId) await syncParentPostStatus(post.postId);
         res.json({ success: true, post });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -174,6 +191,15 @@ router.patch("/scheduled/:id/cancel", authMiddleware, authorizePermissions(PERMI
         post.status = "cancelled";
         post.publishLogs.push({ event: "cancelled", detail: `Cancelled by ${req.user.email || req.user._id}` });
         await post.save();
+        if (post.postId) {
+            await syncParentPostStatus(post.postId);
+        } else {
+            await releasePostCredit({
+                workspaceOwnerId: ownerId,
+                jobId: String(post._id),
+                reason: "Cancelled before publication",
+            }).catch(() => {});
+        }
         res.json({ success: true, post });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -284,12 +310,22 @@ router.put("/:id", authMiddleware, authorizePermissions(PERMISSIONS.content.upda
     try {
         const ownerId = resolveWorkspaceOwnerId(req.user);
         const patch = {};
-        for (const k of ["contentText", "content", "title", "description", "postType", "tags", "mediaUrl", "mediaUrls", "linkUrl", "privacyStatus", "channelSettings", "scheduledAt", "scheduledFor", "timezone"]) {
+        for (const k of ["contentText", "content", "title", "description", "postType", "tags", "mediaUrl", "mediaUrls", "linkUrl", "privacyStatus", "channelSettings", "scheduledAt", "scheduledFor", "timezone", "isShort", "categoryId", "playlistId", "selfDeclaredMadeForKids"]) {
             if (req.body?.[k] !== undefined) patch[k] = req.body[k];
         }
         if (patch.contentText && !patch.content) patch.content = patch.contentText;
         if (patch.content && !patch.contentText) patch.contentText = patch.content;
+        if (patch.timezone !== undefined && !isValidTimeZone(patch.timezone)) {
+            return res.status(400).json({ success: false, message: `Invalid timezone "${patch.timezone}".` });
+        }
         if (patch.scheduledFor && !patch.scheduledAt) patch.scheduledAt = patch.scheduledFor;
+        if (patch.scheduledAt) {
+            try {
+                patch.scheduledAt = parseScheduledDateTime(patch.scheduledAt, patch.timezone || "UTC").utcDate;
+            } catch (tzErr) {
+                return res.status(400).json({ success: false, message: tzErr.message });
+            }
+        }
 
         const sp = await ScheduledPost.findOneAndUpdate(
             { _id: req.params.id, $or: [{ workspaceOwnerId: ownerId }, { userId: req.user._id }] },

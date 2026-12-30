@@ -9,6 +9,7 @@ import Preference from "../models/preference.model.js";
 import { resolveWorkspaceOwnerId, ROLES } from "../lib/rbac.js";
 import { getUsageSummary } from "../services/quota.service.js";
 import { logAudit } from "../services/audit.service.js";
+import { isValidTimeZone } from "../utils/timezone.js";
 
 const OPS_LIMITS = {
     LINKEDIN: { DAILY_POSTS: 25, MIN_INTERVAL_MINUTES: 15 },
@@ -116,7 +117,13 @@ export const updateUserProfile = async (req, res) => {
         const allowed = {};
         if (typeof req.body?.name === "string" && req.body.name.trim()) allowed.name = req.body.name.trim();
         if (typeof req.body?.bio === "string") allowed.bio = req.body.bio.trim().slice(0, 500);
-        if (typeof req.body?.timezone === "string") allowed.timezone = req.body.timezone;
+        if (typeof req.body?.timezone === "string") {
+            const tz = req.body.timezone.trim();
+            if (!isValidTimeZone(tz)) {
+                return res.status(400).json({ success: false, message: `Invalid IANA timezone "${tz}".` });
+            }
+            allowed.timezone = tz;
+        }
         const user = await User.findByIdAndUpdate(req.userId, { $set: allowed }, { new: true }).select("-password").lean();
         if (!user) return res.status(404).json({ success: false, message: "User not found" });
         res.status(200).json({ success: true, user });
@@ -131,10 +138,11 @@ export const deleteOwnAccount = async (req, res) => {
         const user = await User.findById(req.userId);
         if (!user) return res.status(404).json({ success: false, message: "User not found" });
         if (user.role === ROLES.SUPER_ADMIN) {
-            const saCount = await User.countDocuments({ role: ROLES.SUPER_ADMIN });
-            if (saCount <= 1) {
-                return res.status(400).json({ success: false, message: "Cannot delete the last Super Admin account." });
-            }
+            return res.status(403).json({
+                success: false,
+                code: "SELF_DELETE_FORBIDDEN",
+                message: "A Super Admin cannot delete their own account.",
+            });
         }
         if (user.password) {
             const password = String(req.body?.password || "");

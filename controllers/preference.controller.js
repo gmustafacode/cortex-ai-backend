@@ -1,7 +1,40 @@
 import Preference from "../models/preference.model.js";
 import { getAllPlatformCapabilities } from "../integrations/registry.js";
+import { isValidTimeZone } from "../utils/timezone.js";
 
 const VALID_MODES = new Set(["Manual", "Semi-Auto", "Full Auto"]);
+const ALLOWED_PREF_FIELDS = new Set([
+    "autoApprove",
+    "schedulingEnabled",
+    "automationLevel",
+    "preferredPlatforms",
+    "defaultPlatforms",
+    "platformPreferences",
+    "audienceType",
+    "contentTone",
+    "captionLength",
+    "hashtagIntensity",
+    "useEmojis",
+    "preferredContentTypes",
+    "postingSchedule",
+    "industryNiche",
+    "brandName",
+    "contentGoals",
+    "scheduleStartDate",
+    "scheduleEndDate",
+    "selectedAccountIds",
+    "topicPreferences",
+    "excludedTopics",
+    "mediaPreference",
+    "webhookUrl",
+    "n8nWebhookUrl",
+    "timezone",
+    "timezoneConfigured",
+    "shortlinkPreference",
+    "autoLinkPreview",
+    "sendSuccessEmails",
+    "sendFailureEmails",
+]);
 const getValidPlatforms = () => new Set(getAllPlatformCapabilities().map((p) => p.platform));
 
 function validateAutomationPayload(body) {
@@ -11,9 +44,7 @@ function validateAutomationPayload(body) {
     }
 
     if (body.timezone !== undefined) {
-        try {
-            new Intl.DateTimeFormat("en-US", { timeZone: body.timezone }).format();
-        } catch {
+        if (!isValidTimeZone(body.timezone)) {
             throw new Error("Invalid timezone");
         }
     }
@@ -99,10 +130,22 @@ export const getPreferences = async (req, res) => {
 export const updatePreferences = async (req, res) => {
     try {
         const userId = req.userId;
-        const updateData = req.body;
-        validateAutomationPayload(updateData);
-        updateData.contentGoals = normalizeContentGoals(updateData.contentGoals);
+        const rawBody = req.body && typeof req.body === "object" ? req.body : {};
+        validateAutomationPayload(rawBody);
 
+        const updateData = {};
+        for (const [key, value] of Object.entries(rawBody)) {
+            if (ALLOWED_PREF_FIELDS.has(key) && value !== undefined) {
+                updateData[key] = value;
+            }
+        }
+        if (updateData.contentGoals !== undefined) {
+            updateData.contentGoals = normalizeContentGoals(updateData.contentGoals);
+        }
+        if (updateData.timezone !== undefined) {
+            updateData.timezone = String(updateData.timezone).trim();
+            updateData.timezoneConfigured = true;
+        }
         if (updateData.postingSchedule && typeof updateData.postingSchedule === "string") {
             updateData.postingSchedule = JSON.parse(updateData.postingSchedule);
         }

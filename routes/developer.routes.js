@@ -8,7 +8,7 @@ import WebhookEndpoint from "../models/webhookEndpoint.model.js";
 import ApiKey from "../models/apiKey.model.js";
 import { hashToken } from "../utils/encryption.js";
 import { publishPost } from "../services/posting.service.js";
-import { consumeQuota } from "../services/quota.service.js";
+import { consumeApiQuota, reservePostCredit, commitPostCredit, releasePostCredit, getUsageSummary } from "../services/quota.service.js";
 
 const router = express.Router();
 
@@ -22,28 +22,85 @@ router.post("/public/posts", async (req, res) => {
 
         await ApiKey.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
 
+        // Separate customer-facing API quota check
+        const apiQuota = await consumeApiQuota({
+            workspaceOwnerId: keyDoc.workspaceOwnerId,
+            userId: keyDoc.userId,
+            keyId: keyDoc._id,
+            endpoint: "/api/developer/public/posts",
+        });
+        if (!apiQuota.allowed) {
+            return res.status(429).json({
+                success: false,
+                code: "API_QUOTA_EXCEEDED",
+                window: apiQuota.window,
+                message: `Customer API quota exhausted (${apiQuota.window}: ${apiQuota.used}/${apiQuota.limit}).`,
+            });
+        }
+
         const { platform, content, contentText, mediaUrl, title } = req.body || {};
         if (!platform || !(content || contentText)) {
             return res.status(400).json({ success: false, message: "platform and content are required." });
         }
 
-        const quota = await consumeQuota(keyDoc.workspaceOwnerId, "posts_published", 1, { platform });
-        if (!quota.allowed) {
-            return res.status(402).json({ success: false, code: "QUOTA_EXCEEDED", message: "Publishing quota reached." });
+        const jobId = `pubapi:${keyDoc.workspaceOwnerId}:${Date.now()}:${crypto.randomBytes(4).toString("hex")}`;
+        const postQuota = await reservePostCredit({
+            workspaceOwnerId: keyDoc.workspaceOwnerId,
+            userId: keyDoc.userId,
+            jobId,
+            destinationCount: 1,
+            source: "api",
+        });
+        if (!postQuota.allowed) {
+            return res.status(402).json({
+                success: false,
+                code: "QUOTA_EXCEEDED",
+                window: postQuota.window,
+                message: `Publishing quota reached (${postQuota.window}: ${postQuota.used}/${postQuota.limit}).`,
+            });
         }
 
-        const result = await publishPost({
-            userId: keyDoc.userId,
-            workspaceOwnerId: keyDoc.workspaceOwnerId,
-            platform,
-            contentText: contentText || content,
-            mediaUrl,
-            title,
-        });
-
-        res.json({ success: true, platform, result });
+        try {
+            const result = await publishPost({
+                userId: keyDoc.userId,
+                workspaceOwnerId: keyDoc.workspaceOwnerId,
+                platform,
+                contentText: contentText || content,
+                mediaUrl,
+                title,
+            });
+            await commitPostCredit({ workspaceOwnerId: keyDoc.workspaceOwnerId, jobId, destinationCount: 1, publishedCount: 1 });
+            res.json({ success: true, platform, result, apiRemaining: apiQuota.remaining });
+        } catch (pubErr) {
+            await releasePostCredit({ workspaceOwnerId: keyDoc.workspaceOwnerId, jobId, reason: pubErr.message });
+            throw pubErr;
+        }
     } catch (err) {
         res.status(err.status || 500).json({ success: false, code: err.code, message: err.message });
+    }
+});
+
+// Customer API Usage check endpoint
+router.get("/public/usage", async (req, res) => {
+    try {
+        const rawKey = String(req.headers["x-api-key"] || "");
+        if (!rawKey) return res.status(401).json({ success: false, message: "Missing x-api-key header." });
+        const keyDoc = await ApiKey.findOne({ keyHash: hashToken(rawKey), isActive: true });
+        if (!keyDoc) return res.status(401).json({ success: false, message: "Invalid or revoked API key." });
+
+        const apiQuota = await consumeApiQuota({
+            workspaceOwnerId: keyDoc.workspaceOwnerId,
+            userId: keyDoc.userId,
+            keyId: keyDoc._id,
+            endpoint: "/api/developer/public/usage",
+        });
+        if (!apiQuota.allowed) {
+            return res.status(429).json({ success: false, code: "API_QUOTA_EXCEEDED", window: apiQuota.window, message: "API quota reached." });
+        }
+        const summary = await getUsageSummary(keyDoc.workspaceOwnerId);
+        res.json({ success: true, summary });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
     }
 });
 

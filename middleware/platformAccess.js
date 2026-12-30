@@ -1,6 +1,8 @@
 import PlatformConfiguration from "../models/platformConfiguration.model.js";
 import Subscription from "../models/subscription.model.js";
 import User from "../models/user.model.js";
+import { checkConnectedAccountLimit } from "../services/quota.service.js";
+import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 
 /**
  * Resolves effective runtime policy for a social platform from PlatformConfiguration.
@@ -177,7 +179,7 @@ export const assertConnectAllowed = async ({ req, res, platform, userId }) => {
             .lean()
             .catch(() => null);
     }
-    const workspaceOwnerId = user?.workspaceOwnerId ? String(user.workspaceOwnerId) : userId ? String(userId) : null;
+    const workspaceOwnerId = user ? resolveWorkspaceOwnerId(user) : (userId ? String(userId) : null);
     const check = await checkPlatformConnectionAccess({ platform, user, workspaceOwnerId });
     if (!check.allowed) {
         res.status(check.status || 403).json({
@@ -188,6 +190,22 @@ export const assertConnectAllowed = async ({ req, res, platform, userId }) => {
         });
         return false;
     }
+
+    if (workspaceOwnerId && user?.role !== "SUPER_ADMIN" && req?.query?.reconnect !== "1") {
+        const slotCheck = await checkConnectedAccountLimit(workspaceOwnerId, { userId, platform }).catch(() => ({ allowed: true }));
+        if (!slotCheck.allowed) {
+            res.status(403).json({
+                success: false,
+                code: slotCheck.code,
+                platform: String(platform).toLowerCase(),
+                used: slotCheck.used,
+                limit: slotCheck.limit,
+                message: slotCheck.message,
+            });
+            return false;
+        }
+    }
+
     return true;
 };
 
