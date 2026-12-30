@@ -58,6 +58,8 @@ import channelRulesRoutes from "./routes/channelRules.routes.js";
 import superAdminAuthRoutes from "./routes/superAdminAuth.routes.js";
 import platformAccessRoutes from "./routes/platformAccess.routes.js";
 import adminPlatformAccessRoutes from "./routes/adminPlatformAccess.routes.js";
+import adminConversationsRoutes from "./routes/adminConversations.routes.js";
+import superAdminConversationsRoutes from "./routes/superAdminConversations.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -214,6 +216,9 @@ export function createApp() {
     app.use("/api/super-admin/platforms", platformRoutes);
     app.use("/api/super-admin/platform-access", adminPlatformAccessRoutes);
     app.use("/api/admin/platform-access", adminPlatformAccessRoutes);
+    app.use("/api/super-admin/conversations", superAdminConversationsRoutes);
+    app.use("/api/admin/conversations", superAdminConversationsRoutes);
+    app.use("/api/admin-conversations", adminConversationsRoutes);
     app.use("/api/platform-access", platformAccessRoutes);
     app.use("/api/super-admin", adminRoutes);
 
