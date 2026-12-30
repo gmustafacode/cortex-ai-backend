@@ -8,7 +8,7 @@ import AdvertisingAdGroup from "../models/advertisingAdGroup.model.js";
 import AdvertisingAd from "../models/advertisingAd.model.js";
 import AdvertisingAuditLog from "../models/advertisingAuditLog.model.js";
 import { PROVIDER_CAMPAIGN_SPECS, getProviderCampaignSpec, validateCampaignSpec } from "../ads/providerSpecs.js";
-import { executeCampaignLaunch } from "../ads/services/adLaunch.service.js";
+import { executeCampaignLaunch, resolveAccountAccessContext } from "../ads/services/adLaunch.service.js";
 import { getAdProvider } from "../ads/providers/adProvider.registry.js";
 import { createNotification } from "../services/notification.service.js";
 
@@ -426,7 +426,11 @@ router.post("/campaigns/:id/pause", authorizePermissions(PERMISSIONS.ads.manage)
                     message: `${campaign.provider} live pause API is not enabled yet for externally synced campaign ${campaign.externalCampaignId}.`,
                 });
             }
-            await provider.pauseCampaign({ campaign, workspaceOwnerId: ownerId });
+            const { accessToken, account } = await resolveAccountAccessContext({
+                advertisingAccountId: campaign.advertisingAccountId,
+                workspaceOwnerId: ownerId,
+            });
+            await provider.pauseCampaign({ accessToken, account, campaign, workspaceOwnerId: ownerId });
         }
 
         campaign.status = "paused";
@@ -461,7 +465,11 @@ router.post("/campaigns/:id/resume", authorizePermissions(PERMISSIONS.ads.manage
                     message: `${campaign.provider} live resume API is not enabled yet for externally synced campaign ${campaign.externalCampaignId}.`,
                 });
             }
-            await provider.resumeCampaign({ campaign, workspaceOwnerId: ownerId });
+            const { accessToken, account } = await resolveAccountAccessContext({
+                advertisingAccountId: campaign.advertisingAccountId,
+                workspaceOwnerId: ownerId,
+            });
+            await provider.resumeCampaign({ accessToken, account, campaign, workspaceOwnerId: ownerId });
         }
 
         campaign.status = campaign.externalCampaignId ? "active" : "draft";

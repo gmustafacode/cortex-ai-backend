@@ -10,6 +10,34 @@ import { validateCampaignSpec } from "../providerSpecs.js";
 import { checkPlatformPublishAccess } from "../../middleware/platformAccess.js";
 import { createNotification } from "../../services/notification.service.js";
 
+export async function resolveAccountAccessContext({ advertisingAccountId, workspaceOwnerId, providerKey = null }) {
+    const filter = { workspaceOwnerId };
+    if (advertisingAccountId) filter._id = advertisingAccountId;
+    if (providerKey) filter.provider = providerKey;
+
+    const account = await AdvertisingAccount.findOne(filter).lean();
+    if (!account || account.status === "disconnected" || account.status === "disabled") {
+        const err = new Error("Selected advertising account is disconnected or disabled. Reconnect in Ad Accounts.");
+        err.status = 400;
+        err.code = "AD_ACCOUNT_UNAUTHORIZED";
+        throw err;
+    }
+
+    const connection = await AdvertisingConnection.findOne({
+        _id: account.connectionId,
+        workspaceOwnerId,
+    });
+    const accessToken = resolveEncryptedSecret(connection?.encryptedAccessToken);
+    if (!connection || connection.status !== "active" || !accessToken) {
+        const err = new Error(`Active OAuth authorization is required for ${account.provider}. Connect or refresh your Ad Account first.`);
+        err.status = 401;
+        err.code = "AD_CONNECTION_REQUIRED";
+        throw err;
+    }
+
+    return { account, connection, accessToken };
+}
+
 /**
  * Executes an explicit spend-confirmed campaign launch or pause/resume call against a provider.
  * Strictly blocks fake launches when provider credentials/launchers are unavailable or authorization expired.
