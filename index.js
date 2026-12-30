@@ -64,6 +64,7 @@ import adAccountsRoutes from "./routes/adAccounts.routes.js";
 import adsManagerRoutes from "./routes/adsManager.routes.js";
 import metaAdsRoutes from "./routes/metaAds.routes.js";
 import googleAdsRoutes from "./routes/googleAds.routes.js";
+import tiktokAdsRoutes from "./routes/tiktokAds.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -226,6 +227,7 @@ export function createApp() {
     app.use("/api/platform-access", platformAccessRoutes);
     app.use("/api/ads/meta", metaAdsRoutes);
     app.use("/api/ads/google", googleAdsRoutes);
+    app.use("/api/ads/tiktok", tiktokAdsRoutes);
     app.use("/api/ads", adAccountsRoutes);
     app.use("/api/ads", adsManagerRoutes);
     app.use("/api/super-admin", adminRoutes);
