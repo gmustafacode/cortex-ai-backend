@@ -2,7 +2,13 @@ import express from "express";
 import authMiddleware from "../middleware/auth.js";
 import { authorizeRoles } from "../middleware/rbac.js";
 import { ROLES } from "../lib/rbac.js";
-import { getPlatforms, getPlatform, updatePlatformStatus } from "../controllers/platform.controller.js";
+import {
+    getPlatforms,
+    getPlatform,
+    updatePlatformStatus,
+    updatePlatformCredentials,
+    testPlatformDiagnostics,
+} from "../controllers/platform.controller.js";
 
 const router = express.Router();
 
@@ -15,5 +21,7 @@ router.use(authMiddleware, authorizeRoles(ROLES.SUPER_ADMIN));
 router.get("/", getPlatforms);
 router.get("/:platform", getPlatform);
 router.patch("/:platform/status", updatePlatformStatus);
+router.put("/:platform/credentials", updatePlatformCredentials);
+router.post("/:platform/test", testPlatformDiagnostics);
 
 export default router;

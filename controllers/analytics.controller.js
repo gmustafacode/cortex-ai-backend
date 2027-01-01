@@ -7,8 +7,7 @@ import { getFacebookAccount, getFacebookPageToken } from "./facebook/helpers.js"
 import axios from "axios";
 import PDFDocument from "pdfkit";
 import { stripEmojis } from "../services/ai.service.js";
-
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+import { routeAiRequest } from "../services/aiProvider.service.js";
 
 /**
  * Calculates start and end timestamps based on period presets
@@ -312,24 +311,16 @@ Rules:
 - Focus on content format variety, cadence, thought leadership engagement, and growth.
 - Format each bullet as: "TITLE: Actionable insight"`;
 
-        const groqRes = await axios.post(
-            GROQ_API_URL,
-            {
-                model: "qwen/qwen3.8-27b",
-                messages: [{ role: "user", content: prompt }],
-                temperature: 0.6,
-                max_tokens: 500
-            },
-            {
-                headers: {
-                    Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-                    "Content-Type": "application/json"
-                },
-                timeout: 25000
-            }
-        );
+        const aiRes = await routeAiRequest({
+            messages: [{ role: "user", content: prompt }],
+            taskType: "analytics",
+            agentName: "analytics_insights_agent",
+            temperature: 0.5,
+            maxTokens: 550,
+            timeoutMs: 25000,
+        });
 
-        const rawInsights = groqRes.data.choices[0].message.content.trim();
+        const rawInsights = aiRes.content.trim();
         const cleanedInsights = stripEmojis(rawInsights)
             .split("\n")
             .map((line) => line.replace(/^[-*•0-9.]+\s*/, "").trim())
@@ -338,7 +329,9 @@ Rules:
 
         res.status(200).json({
             success: true,
-            insights: cleanedInsights
+            insights: cleanedInsights,
+            provider: aiRes.providerId,
+            model: aiRes.modelUsed,
         });
     } catch (error) {
         console.warn("[AI Insights Fallback]:", error.message);

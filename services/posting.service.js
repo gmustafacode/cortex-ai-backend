@@ -1,7 +1,7 @@
 import axios from "axios";
 import SocialAccount from "../models/socialAccount.model.js";
 import User from "../models/user.model.js";
-import { decrypt, isEncrypted } from "../utils/encryption.js";
+import { encrypt, decrypt, isEncrypted } from "../utils/encryption.js";
 import { publishLinkedInVideo } from "../controllers/linkedin/videoPost.controller.js";
 import { getLinkedInVersion } from "../controllers/linkedin/helpers.js";
 import { checkPlatformPublishAccess, isPlatformActive } from "../middleware/platformAccess.js";
@@ -17,6 +17,7 @@ import {
     AdapterError,
     classifyProviderError,
     resolveAccountAccessToken,
+    resolveAccountRefreshToken,
 } from "../integrations/adapter.interface.js";
 
 /**
@@ -117,6 +118,24 @@ export const publishPost = async (post) => {
     }
 
     post.socialAccountId = account;
+    if (post.canonicalPayload && typeof post.canonicalPayload === "object") {
+        // Guarantee approved canonical payload is sent verbatim without silent post-approval alteration
+        const cp = post.canonicalPayload;
+        if (cp.contentText) post.contentText = cp.contentText;
+        if (cp.title !== undefined) post.title = cp.title;
+        if (cp.description !== undefined) post.description = cp.description;
+        if (Array.isArray(cp.tags)) post.tags = cp.tags;
+        if (cp.linkUrl !== undefined) post.linkUrl = cp.linkUrl;
+        if (cp.targetId !== undefined) post.targetId = cp.targetId;
+        if (Array.isArray(cp.mediaUrls) && cp.mediaUrls.length > 0) {
+            post.mediaUrls = cp.mediaUrls;
+            post.mediaUrl = cp.mediaUrls[0];
+        }
+        if (cp.coverUrl !== undefined) post.coverUrl = cp.coverUrl;
+        if (cp.privacyStatus) post.privacyStatus = cp.privacyStatus;
+        if (cp.postType) post.postType = cp.postType;
+        if (typeof cp.isShort === "boolean") post.isShort = cp.isShort;
+    }
     const accessToken = resolveAccountAccessToken(account);
     if (!accessToken && platform !== "facebook") {
         throw new AdapterError(`Missing access token for ${platform}. Please reconnect the account.`, {
@@ -400,8 +419,29 @@ export const publishToFacebook = async (account, post) => {
     }
 };
 
-const publishToX = async (_account, post, accessToken) => {
+const publishToX = async (account, post, currentAccessToken) => {
     try {
+        let accessToken = currentAccessToken;
+        if (account?.tokenExpiresAt && new Date(account.tokenExpiresAt).getTime() - Date.now() < 120_000) {
+            const refreshTok = resolveAccountRefreshToken(account);
+            if (refreshTok && process.env.X_CLIENT_ID) {
+                try {
+                    const basicAuth = Buffer.from(`${process.env.X_CLIENT_ID}:${process.env.X_CLIENT_SECRET || ""}`).toString("base64");
+                    const tokRes = await axios.post(
+                        "https://api.twitter.com/2/oauth2/token",
+                        new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshTok }),
+                        { headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: `Basic ${basicAuth}` } }
+                    );
+                    if (tokRes.data?.access_token) {
+                        accessToken = tokRes.data.access_token;
+                        account.encryptedAccessToken = encrypt(accessToken);
+                        if (tokRes.data.refresh_token) account.encryptedRefreshToken = encrypt(tokRes.data.refresh_token);
+                        if (tokRes.data.expires_in) account.tokenExpiresAt = new Date(Date.now() + Number(tokRes.data.expires_in) * 1000);
+                        await account.save().catch(() => {});
+                    }
+                } catch { /* fallback to current token */ }
+            }
+        }
         const text = (post.contentText || post.content || "").slice(0, 280);
         const response = await axios.post(
             "https://api.twitter.com/2/tweets",

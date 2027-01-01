@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import http from "node:http";
 import defaultApp, { createApp } from "../index.js";
+import { UNIVERSAL_PLATFORM_IDS } from "../utils/platformCatalog.js";
 
 function startTestServer() {
     const app = createApp();
@@ -26,7 +27,10 @@ test("GET / returns healthy Cortex AI metadata and security headers", async () =
         assert.equal(res.headers.get("x-powered-by"), null);
         const body = await res.json();
         assert.equal(body.name, "Cortex AI API");
-        assert.deepEqual(body.platforms.sort(), ["facebook", "instagram", "linkedin", "threads", "tiktok", "x", "youtube"]);
+        assert.deepEqual([...body.platforms].sort(), [...UNIVERSAL_PLATFORM_IDS].sort());
+        for (const core of ["facebook", "instagram", "linkedin", "threads", "tiktok", "x", "youtube"]) {
+            assert.ok(body.platforms.includes(core), `Expected core platform ${core} in GET / response`);
+        }
     } finally {
         server.close();
     }

@@ -6,6 +6,7 @@ import { PERMISSIONS, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { assertConnectAllowed } from "../middleware/platformAccess.js";
 import { getAdProvider, getAllAdProvidersSummary } from "../ads/providers/adProvider.registry.js";
 import { resolveEncryptedSecret } from "../ads/providers/baseAdProvider.js";
+import { hydrateAdProviderCredentialsFromDB } from "./superAdminAds.routes.js";
 import AdvertisingConnection from "../models/advertisingConnection.model.js";
 import AdvertisingAccount from "../models/advertisingAccount.model.js";
 import PlatformConfiguration from "../models/platformConfiguration.model.js";
@@ -20,6 +21,7 @@ const router = express.Router();
 // ─── Provider Catalog & Configuration Readiness ─────────────────────────────
 router.get("/providers", authMiddleware, authorizePermissions(PERMISSIONS.ads.read), async (_req, res) => {
     try {
+        await hydrateAdProviderCredentialsFromDB();
         const configs = await PlatformConfiguration.find({}).lean().catch(() => []);
         const cfgMap = new Map(configs.map((c) => [c.platform, c]));
 
@@ -44,6 +46,7 @@ router.get("/providers", authMiddleware, authorizePermissions(PERMISSIONS.ads.re
 
 // ─── OAuth Initiation (Bearer header or short-lived ?token= for redirect) ───
 router.get("/oauth/:provider/connect", async (req, res) => {
+    await hydrateAdProviderCredentialsFromDB();
     const provider = getAdProvider(req.params.provider);
     if (!provider) {
         return res.status(404).json({ success: false, message: `Unsupported ad provider: ${req.params.provider}` });

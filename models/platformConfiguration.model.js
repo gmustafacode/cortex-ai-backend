@@ -50,6 +50,32 @@ const platformConfigurationSchema = new mongoose.Schema(
             type: String,
             default: null,
         },
+        // Encrypted platform developer credentials managed by Super Admin (AES-256-GCM ciphertext only)
+        encryptedCredentials: {
+            type: mongoose.Schema.Types.Mixed,
+            default: {},
+            select: false,
+        },
+        credentialHints: {
+            type: mongoose.Schema.Types.Mixed,
+            default: {},
+        },
+        oauthScopes: {
+            type: String,
+            default: null,
+        },
+        apiVersion: {
+            type: String,
+            default: null,
+        },
+        lastTestedAt: {
+            type: Date,
+            default: null,
+        },
+        lastTestResult: {
+            type: mongoose.Schema.Types.Mixed,
+            default: null,
+        },
         updatedBy: {
             type: String,
             default: null,

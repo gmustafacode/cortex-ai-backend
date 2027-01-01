@@ -1,13 +1,13 @@
-import axios from "axios";
 import mongoose from "mongoose";
 import AILog from "../models/aiLog.model.js";
 import ContentQueue from "../models/contentQueue.model.js";
-import ContentAiAnalysis from "../models/contentAiAnalysis.model.js";
 import AIProcessingLog from "../models/aiProcessingLog.model.js";
 import AILearningExample from "../models/aiLearningExample.model.js";
 import Preference from "../models/preference.model.js";
 import Business from "../models/business.model.js";
 import { PLATFORM_CATALOG, normalizePlatformId } from "../utils/platformCatalog.js";
+import { routeAiRequest } from "./aiProvider.service.js";
+import { parseJsonLenient } from "./aiAdapters.service.js";
 
 async function safeLogAI({ userId, actionType, prompt, response, modelUsed, status, errorMessage }) {
     try {
@@ -19,60 +19,41 @@ async function safeLogAI({ userId, actionType, prompt, response, modelUsed, stat
                 response,
                 modelUsed,
                 status: status || "success",
-                errorMessage
+                errorMessage,
             });
         }
     } catch {
-        // Non-critical logging error, do not fail user request
+        // Non-critical logging error
     }
 }
 
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
-const CANDIDATE_MODELS = [
-    "qwen/qwen3.8-27b",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "groq/compound-mini"
-];
-
-const groqRequest = async (messages, options = {}) => {
-    const key = process.env.GROQ_API_KEY;
-    if (!key) throw new Error("GROQ_API_KEY missing in environment variables");
-
-    let lastError = null;
-
-    for (const model of CANDIDATE_MODELS) {
-        try {
-            const body = {
-                model,
-                messages,
-                temperature: options.temperature ?? 0.7,
-                max_tokens: options.max_tokens ?? 800
-            };
-            if (options.json) {
-                body.response_format = { type: "json_object" };
-            }
-
-            const response = await axios.post(GROQ_API_URL, body, {
-                headers: {
-                    Authorization: `Bearer ${key}`,
-                    "Content-Type": "application/json"
-                },
-                timeout: options.timeout ?? 25000
-            });
-
-            return {
-                content: response.data.choices[0].message.content.trim(),
-                modelUsed: model
-            };
-        } catch (err) {
-            lastError = err;
-            console.warn(`[AI-Service] Model ${model} failed:`, err.response?.data?.error?.message || err.message);
-        }
-    }
-
-    throw new Error(`All candidate models failed. Last error: ${lastError?.response?.data?.error?.message || lastError?.message}`);
-};
+/**
+ * Centralized router-backed LLM helper (eliminates direct Groq-only calls).
+ */
+async function centralRequest(messages, options = {}) {
+    const res = await routeAiRequest({
+        messages,
+        taskType: options.taskType || (options.json ? "structured" : "chat"),
+        agentName: options.agentName || "ai_service",
+        strategy: options.strategy || null,
+        preferredProvider: options.preferredProvider || null,
+        model: options.model || null,
+        json: Boolean(options.json),
+        temperature: options.temperature ?? 0.7,
+        maxTokens: options.max_tokens ?? options.maxTokens ?? 900,
+        timeoutMs: options.timeout ?? 25000,
+        workspaceOwnerId: options.workspaceOwnerId || null,
+        userId: options.userId || null,
+        chargeCustomerCredit: false, // Controllers enforce weighted AI credit ledger around public endpoints
+    });
+    return {
+        content: res.content,
+        parsed: res.parsed,
+        provider: res.providerId,
+        modelUsed: `${res.providerId}:${res.modelUsed}`,
+        attempts: res.attempts || [],
+    };
+}
 
 export const stripEmojis = (text) => {
     if (!text || typeof text !== "string") return "";
@@ -125,13 +106,14 @@ export const generateSocialPost = async (
         const normPlatform = normalizePlatformId(platform) || "linkedin";
         let learningContext = "";
         let brandContext = "";
+        let pref = null;
         try {
-            const [pastLearnings, business] = await Promise.all([
-                AILearningExample.find({ userId }).sort({ createdAt: -1 }).limit(8).lean(),
-                Business.findOne({ $or: [{ workspaceOwnerId: String(userId) }, { userId }] })
-                    .sort({ isDefault: -1, updatedAt: -1 })
-                    .lean(),
+            const [pastLearnings, business, userPref] = await Promise.all([
+                userId ? AILearningExample.find({ userId }).sort({ createdAt: -1 }).limit(8).lean() : [],
+                userId ? Business.findOne({ $or: [{ workspaceOwnerId: String(userId) }, { userId }] }).sort({ isDefault: -1, updatedAt: -1 }).lean() : null,
+                userId ? Preference.findOne({ userId }).lean() : null,
             ]);
+            pref = userPref;
             if (pastLearnings.length > 0) {
                 learningContext = "\nPAST PERFORMANCE LEARNINGS:\n" +
                     pastLearnings.map((l) => `- [${l.sentimentScore > 50 ? "DO THIS" : "AVOID THIS"}] ${l.keyLearnings}`).join("\n");
@@ -167,21 +149,34 @@ export const generateSocialPost = async (
         };
 
         const spec = PLATFORM_CATALOG[normPlatform] || PLATFORM_CATALOG.linkedin;
+        const lang = options.language || pref?.aiLanguage || "English";
+        const guidance = platformGuides[normPlatform] || spec.seoNotes || platformGuides.linkedin;
         const prompt = `You are a senior digital strategist writing tailored content for ${spec.label || normPlatform}.
 Topic / Goal: ${topic}
+Language: ${lang}
 Tone: ${tone}
 Target Audience: ${audience || "Target customers and industry peers"}
 Post Format: ${postType}
 ${options.keywords ? `Target Keywords: ${options.keywords}\n` : ""}${options.cta ? `Requested CTA: ${options.cta}\n` : ""}${brandContext}${learningContext}
 
 Platform Rules (${spec.label || normPlatform}):
-- ${platformGuides[normPlatform] || platformGuides.linkedin}
+- ${guidance}
 - Maximum length: ${spec.maxTextChars || 3000} characters.
 - Do NOT fabricate statistics, fake client testimonials, fake trending volume, or promise viral reach / guaranteed views.
 - Do NOT use markdown code fences or meta commentary.
 - Start directly with the post text.`;
 
-        const { content, modelUsed } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.72 });
+        const { content, modelUsed } = await centralRequest([{ role: "user", content: prompt }], {
+            taskType: "chat",
+            agentName: "content_agent",
+            preferredProvider: options.preferredProvider || (pref?.preferredAiProvider !== "auto" ? pref?.preferredAiProvider : null),
+            model: options.model || (pref?.preferredAiModel !== "auto" ? pref?.preferredAiModel : null),
+            strategy: options.strategy || pref?.aiQualityMode || null,
+            userId,
+            workspaceOwnerId: options.workspaceOwnerId || userId,
+            temperature: 0.72,
+        });
+
         const rawClean = content.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim();
         const cleanedContent = normPlatform === "linkedin" ? stripEmojis(rawClean) : rawClean;
         const finalText = cleanedContent.slice(0, spec.maxTextChars || 3000);
@@ -192,7 +187,7 @@ Platform Rules (${spec.label || normPlatform}):
             prompt: topic,
             response: finalText,
             modelUsed,
-            status: "success"
+            status: "success",
         });
 
         return finalText;
@@ -203,102 +198,111 @@ Platform Rules (${spec.label || normPlatform}):
             actionType: "GENERATE_POST",
             prompt: topic,
             status: "error",
-            errorMessage: error.message
+            errorMessage: error.message,
         });
         throw new Error("Failed to generate AI content: " + error.message);
     }
 };
 
-// ─── Suggest Trending Topics ──────────────────────────────────────────────────
-export const suggestTopics = async (niche = "Technology & Artificial Intelligence", count = 5) => {
+// ─── Suggest Topics (Centralized Router) ──────────────────────────────────────
+export const suggestTopics = async (niche = "Technology & Artificial Intelligence", count = 5, options = {}) => {
     try {
-        const prompt = `You are an executive LinkedIn content strategist.
-Generate ${count} compelling, viral thought leadership topic ideas for professionals in: "${niche}".
-Each idea should have a strong angle (e.g. counter-intuitive lesson, architectural decision, future prediction, leadership mistake).
-Return a JSON object: { "topics": ["Topic 1", "Topic 2", "Topic 3", "Topic 4", "Topic 5"] }`;
-
-        const { content: raw } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.8, json: true });
-        const parsed = JSON.parse(raw);
-        if (parsed?.topics && Array.isArray(parsed.topics)) {
+        const prompt = `You are a content strategist. Generate ${count} practical, search-friendly social topic ideas for: "${niche}". Return strictly valid JSON: { "topics": ["Topic 1", "Topic 2", ...] }`;
+        const res = await centralRequest([{ role: "user", content: prompt }], {
+            taskType: "planning",
+            agentName: "topic_agent",
+            json: true,
+            temperature: 0.75,
+            userId: options.userId,
+            workspaceOwnerId: options.workspaceOwnerId,
+        });
+        const parsed = res.parsed || parseJsonLenient(res.content);
+        if (parsed?.topics && Array.isArray(parsed.topics) && parsed.topics.length > 0) {
             return parsed.topics;
         }
+        throw new Error("Provider returned no topic array");
     } catch (e) {
-        console.warn("[AI-Service] Dynamic topic suggestion fallback:", e.message);
+        console.warn("[AI-Service] Topic suggestion error:", e.message);
+        throw e;
     }
-
-    return [
-        "Why autonomous AI agents are replacing traditional microservices in modern SaaS",
-        "The 3 silent architecture mistakes that kill startup scalability before 10k users",
-        "From senior engineer to tech lead: The hardest mental shifts nobody prepares you for",
-        "Why clean code without business alignment is technical debt in disguise",
-        "How we streamlined multi-platform social media automation using event-driven pipelines"
-    ];
 };
 
-// ─── Refine & Optimize Content ────────────────────────────────────────────────
-export const refineContent = async (content, action = "hook", customInstruction = "") => {
-    try {
-        const actionPrompts = {
-            hook: "Rewrite the opening 1-2 lines to be an irresistible, scroll-stopping hook that dramatically increases click-through rates. Keep the rest of the post intact.",
-            shorten: "Condense this LinkedIn post by 30-40%. Remove filler, make sentences punchier, and preserve all core insights and bullet points.",
-            expand: "Expand this post with deeper actionable takeaways, specific frameworks, and real-world examples.",
-            hashtags: "Analyze the post and replace or add 5 highly targeted, trending LinkedIn hashtags at the bottom.",
-            custom: customInstruction || "Polish and elevate this post for maximum professional engagement."
-        };
+// ─── Refine & Optimize Content (Centralized Router) ───────────────────────────
+export const refineContent = async (content, action = "hook", customInstruction = "", options = {}) => {
+    const plt = normalizePlatformId(options.platform || "linkedin") || "linkedin";
+    const actionPrompts = {
+        hook: "Rewrite the opening 1-2 lines to be a strong, accurate scroll-stopping hook. Keep the rest intact.",
+        shorten: "Condense this post by 30-40% while preserving core points and clarity.",
+        expand: "Expand with actionable takeaways and clear structure without filler.",
+        hashtags: `Replace or add 4-6 relevant, non-spam ${plt} hashtags at the bottom.`,
+        custom: customInstruction || "Polish clarity, readability, and call-to-action without inventing statistics.",
+    };
 
-        const instruction = actionPrompts[action] || actionPrompts.custom;
-        const prompt = `You are an expert LinkedIn copy editor.
-Original Post:
+    const instruction = actionPrompts[action] || actionPrompts.custom;
+    const prompt = `You are a senior editor optimizing content for ${plt}.
+Original Draft:
 """
 ${content}
 """
-
 Task: ${instruction}
-Rules: Return the revised POST CONTENT ONLY. Start directly with the text. Do not add explanations.`;
+Rules: Return the revised POST CONTENT ONLY. No preambles, no code fences, no guaranteed viral claims.`;
 
-        const { content: result } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.7 });
-        return stripEmojis(result.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim());
-    } catch (err) {
-        console.error("[AI-Service] Refinement failed:", err.message);
-        return content;
-    }
+    const { content: result } = await centralRequest([{ role: "user", content: prompt }], {
+        taskType: "formatting",
+        agentName: "formatting_agent",
+        temperature: 0.65,
+        userId: options.userId,
+        workspaceOwnerId: options.workspaceOwnerId,
+    });
+    const clean = result.replace(/^```[a-z]*\n?/i, "").replace(/\n?```$/i, "").trim();
+    return plt === "linkedin" ? stripEmojis(clean) : clean;
 };
 
-// ─── Moderate & optimize content ─────────────────────────────────────────────
-export const moderateContent = async (content, platforms = ["linkedin"]) => {
+// ─── Moderate & QA Check (Centralized Router) ────────────────────────────────
+export const moderateContent = async (content, platforms = ["linkedin"], options = {}) => {
     try {
-        const prompt = `You are a compliance moderator for ${platforms.join(", ")}.
-CONTENT: "${content}"
-Check for hate speech, harassment, spam keywords, offensive content.
-Return JSON: { "isSafe": boolean, "flags": string[], "optimizedText": string }`;
+        const prompt = `You are a social policy compliance reviewer for ${platforms.join(", ")}.
+CONTENT: "${String(content).slice(0, 3500)}"
+Check for hate speech, harassment, misleading claims, spam stuffing, or policy violations.
+Return strict JSON: { "isSafe": boolean, "flags": string[], "optimizedText": string }`;
 
-        const { content: result } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.1, json: true });
-        try {
-            return JSON.parse(result);
-        } catch {
-            return { isSafe: true, flags: [], optimizedText: content };
-        }
+        const res = await centralRequest([{ role: "user", content: prompt }], {
+            taskType: "qa",
+            agentName: "qa_agent",
+            json: true,
+            temperature: 0.1,
+            userId: options.userId,
+            workspaceOwnerId: options.workspaceOwnerId,
+        });
+        const parsed = res.parsed || parseJsonLenient(res.content);
+        return {
+            isSafe: parsed.isSafe ?? true,
+            flags: Array.isArray(parsed.flags) ? parsed.flags : [],
+            optimizedText: parsed.optimizedText || content,
+        };
     } catch {
-        return { isSafe: true, flags: [], optimizedText: content };
+        // Honest fallback when providers unreachable: deterministic policy regex check
+        const q = validateGeneratedContent(content, platforms[0] || "linkedin");
+        return { isSafe: q.valid, flags: q.warnings, optimizedText: content };
     }
 };
 
 // ─── Run Intelligence Layer ──────────────────────────────────────────────────
 export const runIntelligenceLayer = async (userId, topic, audienceOverride, toneOverride, postTypeOverride, platformOverride) => {
     try {
-        const pref = await Preference.findOne({ userId }).lean();
+        const pref = userId ? await Preference.findOne({ userId }).lean() : null;
         const audience = audienceOverride || pref?.audienceType || "Founders & Tech Leaders";
         const tone = toneOverride || pref?.contentTone || "Professional";
         const typeAliases = {
             "text only": "text",
-            "text": "text",
+            text: "text",
             "image + text": "image",
-            "image": "image",
+            image: "image",
             "news/trend": "article",
             "case study": "article",
-            "tutorial": "text",
-            "tips": "text",
-            "question": "text"
+            tutorial: "text",
+            tips: "text",
+            question: "text",
         };
         const postType = typeAliases[String(postTypeOverride || "text").toLowerCase()] || "text";
 
@@ -323,8 +327,8 @@ export const runIntelligenceLayer = async (userId, topic, audienceOverride, tone
                 actionType: "INTELLIGENCE_LAYER",
                 prompt: topic,
                 response: rawContent.substring(0, 500),
-                modelUsed: "qwen/qwen3.8-27b",
-                status: "success"
+                modelUsed: "central_router",
+                status: "success",
             });
         }
 
@@ -332,9 +336,8 @@ export const runIntelligenceLayer = async (userId, topic, audienceOverride, tone
             rawContent,
             platformContent,
             safetyStatus: safety,
-            analytics: { engagementEstimate: 88, viralityScore: 82 },
-            feedbackPrompt: `Tailored thought leadership content generated for: ${topic}`,
-            mediaUrls: []
+            feedbackPrompt: `Tailored content generated for: ${topic}`,
+            mediaUrls: [],
         };
     } catch (e) {
         console.error("[AI-Service] Intelligence layer failed:", e.message);
@@ -342,7 +345,7 @@ export const runIntelligenceLayer = async (userId, topic, audienceOverride, tone
     }
 };
 
-// ─── AI batch processor ───────────────────────────────────────────────────────
+// ─── AI batch processor (Centralized Router) ─────────────────────────────────
 export const processBatch = async (batchSize = 10) => {
     const startedAt = new Date();
     const batchId = `batch-${Date.now()}`;
@@ -360,25 +363,35 @@ export const processBatch = async (batchSize = 10) => {
                     stats.processed++; stats.rejected++; continue;
                 }
 
-                const prompt = `Evaluate this social content:
+                const prompt = `Evaluate this social content objectively for clarity, usefulness, and compliance:
 Content: "${content.substring(0, 4000)}"
-Return JSON: { "category": "tech|business|marketing", "content_quality_score": 0-100, "engagement_score": 0-100, "virality_probability": 0-100, "recommended_platforms": [], "reasoning": "" }`;
+Return strict JSON: { "category": "tech|business|marketing", "content_quality_score": 0-100, "clarity_score": 0-100, "recommended_platforms": [], "reasoning": "" }`;
 
-                const { content: raw } = await groqRequest([{ role: "user", content: prompt }], { temperature: 0.1, json: true, timeout: 35000 });
+                const res = await centralRequest([{ role: "user", content: prompt }], {
+                    taskType: "qa",
+                    agentName: "batch_qa_agent",
+                    json: true,
+                    temperature: 0.1,
+                    timeout: 35000,
+                });
                 let analysis;
-                try { analysis = JSON.parse(raw); } catch { stats.processed++; stats.ai_errors++; continue; }
+                try {
+                    analysis = res.parsed || parseJsonLenient(res.content);
+                } catch {
+                    stats.processed++; stats.ai_errors++; continue;
+                }
 
-                const score = Math.round((analysis.content_quality_score * 0.4) + (analysis.engagement_score * 0.3) + (analysis.virality_probability * 0.3));
+                const score = Math.round(((analysis.content_quality_score || 50) * 0.6) + ((analysis.clarity_score || 50) * 0.4));
                 const decision = score < 40 ? "rejected" : score < 70 ? "review" : "approved";
 
-                await ContentQueue.findByIdAndUpdate(item._id, { status: decision, aiStatus: decision, finalScore: score, decisionReason: `Score: ${score}`, analyzedAt: new Date() });
+                await ContentQueue.findByIdAndUpdate(item._id, { status: decision, aiStatus: decision, finalScore: score, decisionReason: `Quality score: ${score}`, analyzedAt: new Date() });
                 stats.processed++;
                 if (decision === "approved") stats.approved++;
                 else if (decision === "review") stats.review++;
                 else stats.rejected++;
 
-                await new Promise(r => setTimeout(r, 400));
-            } catch (e) {
+                await new Promise((r) => setTimeout(r, 300));
+            } catch {
                 stats.processed++; stats.ai_errors++;
             }
         }

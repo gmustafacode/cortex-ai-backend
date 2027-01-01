@@ -3,6 +3,8 @@ import multer from "multer";
 import authMiddleware from "../middleware/auth.js";
 import { authorizePermissions } from "../middleware/rbac.js";
 import { PERMISSIONS } from "../lib/rbac.js";
+import MediaAsset from "../models/mediaAsset.model.js";
+import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import {
     searchUnsplash,
     searchPexels,
@@ -56,6 +58,57 @@ router.post(
     },
     uploadMedia
 );
+
+// Shared reusable master asset registration (one upload -> multiple destinations)
+router.post("/register-asset", authMiddleware, authorizePermissions(PERMISSIONS.content.create), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const {
+            fingerprint,
+            fileName,
+            mimeType = "application/octet-stream",
+            kind = "image",
+            bytes = null,
+            width = null,
+            height = null,
+            durationSec = null,
+            aspectRatio = null,
+            masterUrl,
+            cloudinaryPublicId = null,
+        } = req.body || {};
+
+        if (!masterUrl || !fileName) {
+            return res.status(400).json({ success: false, message: "masterUrl and fileName are required." });
+        }
+        const safeKind = ["image", "video", "document"].includes(kind) ? kind : "image";
+        const key = String(fingerprint || `${fileName}:${bytes || 0}:${mimeType}:${masterUrl}`).slice(0, 200);
+        const asset = await MediaAsset.findOneAndUpdate(
+            { workspaceOwnerId: ownerId, fingerprint: key },
+            {
+                $set: {
+                    userId: req.user._id,
+                    workspaceOwnerId: ownerId,
+                    fingerprint: key,
+                    fileName: String(fileName).trim(),
+                    mimeType: String(mimeType),
+                    kind: safeKind,
+                    bytes: bytes ? Number(bytes) : null,
+                    width: width ? Number(width) : null,
+                    height: height ? Number(height) : null,
+                    durationSec: durationSec ? Number(durationSec) : null,
+                    aspectRatio: aspectRatio || null,
+                    masterUrl: String(masterUrl).trim(),
+                    cloudinaryPublicId,
+                    status: "ready",
+                },
+            },
+            { upsert: true, new: true }
+        );
+        return res.json({ success: true, asset });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
 
 // Manual cleanup endpoint
 router.delete("/temporary/:publicId", authMiddleware, authorizePermissions(PERMISSIONS.content.delete), cleanupTemporaryMedia);

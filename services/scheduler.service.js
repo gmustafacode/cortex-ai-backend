@@ -527,6 +527,12 @@ export const startScheduler = () => {
         } catch (err) {
             console.error("[Scheduler] AI batch error:", err.message);
         }
+        try {
+            const { evaluateSafetyGatedAutomationRules } = await import("../ads/services/adsIntelligence.service.js");
+            await evaluateSafetyGatedAutomationRules();
+        } catch (err) {
+            console.error("[Scheduler] Ad automation rule eval error:", err.message);
+        }
     });
 
     console.log("[Scheduler] Started (human approval enforced, atomic lock, exponential backoff, platform freeze, DST-aware TZ).");

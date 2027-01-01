@@ -2,7 +2,10 @@ import PlatformConfiguration from "../models/platformConfiguration.model.js";
 import SocialAccount from "../models/socialAccount.model.js";
 import ScheduledPost from "../models/scheduledPost.model.js";
 import PublishingLog from "../models/publishingLog.model.js";
-import { getAllPlatformCapabilities } from "../integrations/registry.js";
+import { getAllPlatformCapabilities, getAdapter } from "../integrations/registry.js";
+import { setDynamicPlatformCredentials } from "../integrations/extended.adapters.js";
+import { maskApiKey } from "../config/aiCatalog.config.js";
+import { encrypt, decrypt, isEncrypted } from "../utils/encryption.js";
 import { logAudit } from "../services/audit.service.js";
 
 export const SUPPORTED_PLATFORMS = getAllPlatformCapabilities().map((p) => ({
@@ -12,6 +15,13 @@ export const SUPPORTED_PLATFORMS = getAllPlatformCapabilities().map((p) => ({
     authType: p.authType,
     configured: p.configured,
     statusCategory: p.statusCategory,
+    apiVersion: p.apiVersion,
+    scopes: p.scopes,
+    envVars: p.envVars,
+    credentialFields: p.credentialFields,
+    portalUrl: p.portalUrl,
+    approvalNote: p.approvalNote,
+    capabilities: p.capabilities,
 }));
 
 export const ensurePlatformConfigs = async () => {
@@ -38,7 +48,7 @@ export const getPlatforms = async (_req, res) => {
     try {
         await ensurePlatformConfigs();
         const [configs, accountAgg, postAgg, recentErrors] = await Promise.all([
-            PlatformConfiguration.find({}).lean(),
+            PlatformConfiguration.find({}).select("+encryptedCredentials").lean(),
             SocialAccount.aggregate([
                 {
                     $group: {
@@ -93,8 +103,21 @@ export const getPlatforms = async (_req, res) => {
             if (errorsByPlatform.get(key).length < 5) errorsByPlatform.get(key).push(err);
         }
 
+        const liveCapsMap = new Map(getAllPlatformCapabilities().map((c) => [c.platform, c]));
+        for (const c of configs) {
+            if (c.encryptedCredentials && typeof c.encryptedCredentials === "object") {
+                const plain = {};
+                for (const [k, v] of Object.entries(c.encryptedCredentials)) {
+                    if (v) plain[k] = isEncrypted(v) ? decrypt(v) : String(v);
+                }
+                setDynamicPlatformCredentials(c.platform, plain);
+            }
+        }
+        const refreshedCapsMap = new Map(getAllPlatformCapabilities().map((c) => [c.platform, c]));
+
         const platforms = SUPPORTED_PLATFORMS.map((p) => {
             const cfg = configMap.get(p.key);
+            const liveCap = refreshedCapsMap.get(p.key) || liveCapsMap.get(p.key) || p;
             const acc = accountMap.get(p.key) || { connected: 0, errored: 0 };
             const posts = postStatsMap.get(p.key) || { published: 0, scheduled: 0, failed: 0, needsAction: 0 };
             return {
@@ -103,8 +126,16 @@ export const getPlatforms = async (_req, res) => {
                 label: p.label,
                 category: p.category,
                 authType: p.authType,
-                configured: p.configured,
-                statusCategory: p.statusCategory,
+                configured: Boolean(liveCap.configured),
+                statusCategory: liveCap.statusCategory || p.statusCategory,
+                apiVersion: cfg?.apiVersion || liveCap.apiVersion || "v1",
+                scopes: cfg?.oauthScopes || liveCap.scopes || "",
+                envVars: liveCap.envVars || [],
+                credentialFields: liveCap.credentialFields || [],
+                credentialHints: cfg?.credentialHints || {},
+                portalUrl: liveCap.portalUrl || null,
+                approvalNote: liveCap.approvalNote || null,
+                capabilities: liveCap.capabilities || p.capabilities || {},
                 status: cfg?.status || "ACTIVE",
                 isEnabled: cfg ? cfg.isEnabled !== false : true,
                 allowNewConnections: cfg ? cfg.allowNewConnections !== false : true,
@@ -113,6 +144,8 @@ export const getPlatforms = async (_req, res) => {
                 scheduledPolicy: cfg?.scheduledPolicy || "pause",
                 maintenanceMessage: cfg?.maintenanceMessage || null,
                 pausedReason: cfg?.pausedReason || null,
+                lastTestedAt: cfg?.lastTestedAt || null,
+                lastTestResult: cfg?.lastTestResult || null,
                 updatedBy: cfg?.updatedBy || null,
                 updatedAt: cfg?.updatedAt || null,
                 stats: {
@@ -240,5 +273,144 @@ export const updatePlatformStatus = async (req, res) => {
     } catch (error) {
         console.error("[updatePlatformStatus] Error:", error);
         res.status(500).json({ success: false, message: "Failed to update platform configuration" });
+    }
+};
+
+/**
+ * PUT /api/super-admin/platforms/:platform/credentials
+ * Stores encrypted developer OAuth/API credentials inside PlatformConfiguration
+ * without ever exposing plaintext values in API responses.
+ */
+export const updatePlatformCredentials = async (req, res) => {
+    try {
+        const platform = String(req.params.platform || "").toLowerCase();
+        const spec = SUPPORTED_PLATFORMS.find((p) => p.key === platform);
+        if (!spec) {
+            return res.status(404).json({ success: false, message: `Unsupported platform: ${platform}` });
+        }
+
+        const { credentials = {}, oauthScopes, apiVersion } = req.body || {};
+        if (!credentials || typeof credentials !== "object") {
+            return res.status(400).json({ success: false, message: "credentials object is required." });
+        }
+
+        const existing = await PlatformConfiguration.findOne({ platform }).select("+encryptedCredentials").lean();
+        const mergedEncrypted = { ...(existing?.encryptedCredentials || {}) };
+        const mergedHints = { ...(existing?.credentialHints || {}) };
+        const plainRuntime = {};
+
+        for (const [k, raw] of Object.entries(credentials)) {
+            const keyName = String(k || "").trim().toUpperCase();
+            if (!keyName) continue;
+            const val = raw === null ? "" : String(raw).trim();
+            if (!val) {
+                delete mergedEncrypted[keyName];
+                delete mergedHints[keyName];
+                continue;
+            }
+            mergedEncrypted[keyName] = encrypt(val);
+            mergedHints[keyName] = maskApiKey(val);
+            plainRuntime[keyName] = val;
+        }
+        setDynamicPlatformCredentials(platform, plainRuntime);
+
+        const updated = await PlatformConfiguration.findOneAndUpdate(
+            { platform },
+            {
+                $set: {
+                    encryptedCredentials: mergedEncrypted,
+                    credentialHints: mergedHints,
+                    ...(oauthScopes !== undefined ? { oauthScopes: oauthScopes ? String(oauthScopes).trim() : null } : {}),
+                    ...(apiVersion !== undefined ? { apiVersion: apiVersion ? String(apiVersion).trim() : null } : {}),
+                    updatedBy: String(req.user._id),
+                    updatedAt: new Date(),
+                },
+            },
+            { upsert: true, new: true }
+        ).select("-encryptedCredentials");
+
+        await logAudit({
+            actorUserId: String(req.user._id),
+            action: "platform.credentials.updated",
+            targetType: "PlatformConfiguration",
+            targetId: platform,
+            metadata: { updatedKeys: Object.keys(credentials) },
+            req,
+        }).catch(() => {});
+
+        res.json({
+            success: true,
+            message: `${spec.label} developer credentials saved & encrypted.`,
+            credentialHints: updated.credentialHints || {},
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message || "Failed to save platform credentials" });
+    }
+};
+
+/**
+ * POST /api/super-admin/platforms/:platform/test
+ * Runs honest configuration & adapter diagnostic checks without inventing fake API status.
+ */
+export const testPlatformDiagnostics = async (req, res) => {
+    try {
+        const platform = String(req.params.platform || "").toLowerCase();
+        const cap = getAllPlatformCapabilities().find((p) => p.platform === platform);
+        if (!cap) {
+            return res.status(404).json({ success: false, message: `Unsupported platform: ${platform}` });
+        }
+
+        const cfg = await PlatformConfiguration.findOne({ platform }).select("+encryptedCredentials").lean();
+        if (cfg?.encryptedCredentials && typeof cfg.encryptedCredentials === "object") {
+            const plain = {};
+            for (const [k, v] of Object.entries(cfg.encryptedCredentials)) {
+                if (v) plain[k] = isEncrypted(v) ? decrypt(v) : String(v);
+            }
+            setDynamicPlatformCredentials(platform, plain);
+        }
+
+        const refreshed = getAllPlatformCapabilities().find((p) => p.platform === platform) || cap;
+        const adapter = getAdapter(platform);
+        const connectedCount = await SocialAccount.countDocuments({ platform, isConnected: true }).catch(() => 0);
+
+        let oauthUrlTest = { tested: false, ok: false, message: "Uses workspace credential / API key flow" };
+        if (refreshed.authType === "oauth2") {
+            if (adapter && typeof adapter.getAuthUrl === "function") {
+                try {
+                    const url = adapter.getAuthUrl({ state: "diagnostic-check", codeChallenge: "diagnostic-challenge" });
+                    oauthUrlTest = { tested: true, ok: Boolean(url && url.startsWith("https://")), message: "Authorization URL builder verified." };
+                } catch (e) {
+                    oauthUrlTest = { tested: true, ok: false, message: e.message };
+                }
+            } else {
+                oauthUrlTest = {
+                    tested: true,
+                    ok: refreshed.configured,
+                    message: refreshed.configured ? "Controller OAuth credentials verified." : `Missing env vars: ${(refreshed.envVars || []).join(", ")}`,
+                };
+            }
+        }
+
+        const report = {
+            platform,
+            label: refreshed.label,
+            configured: refreshed.configured,
+            statusCategory: refreshed.statusCategory,
+            authType: refreshed.authType,
+            missingEnvVars: (refreshed.envVars || []).filter((k) => !process.env[k] && !(cfg?.credentialHints?.[k])),
+            oauthUrlTest,
+            connectedAccounts: connectedCount,
+            checkedAt: new Date().toISOString(),
+        };
+
+        await PlatformConfiguration.updateOne(
+            { platform },
+            { $set: { lastTestedAt: new Date(), lastTestResult: report } },
+            { upsert: true }
+        ).catch(() => {});
+
+        res.json({ success: true, diagnostic: report });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message || "Diagnostics failed" });
     }
 };

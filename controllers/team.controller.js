@@ -1,9 +1,14 @@
 import User from "../models/user.model.js";
 import TeamMember from "../models/teamMember.model.js";
-import { ROLES, isPlatformRole, resolveWorkspaceOwnerId } from "../lib/rbac.js";
+import { ROLES, WORKSPACE_ROLES, isPlatformRole, resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { validateRoleAssignment } from "../middleware/rbac.js";
 import { logAudit } from "../services/audit.service.js";
 import { checkTeamSeatLimit } from "../services/quota.service.js";
+
+function resolveWorkspaceRole(input) {
+    const val = String(input || "").toUpperCase().trim();
+    return Object.values(WORKSPACE_ROLES).includes(val) ? val : WORKSPACE_ROLES.EDITOR;
+}
 
 function resolveTargetWorkspace(req) {
     const me = req.user;
@@ -27,6 +32,8 @@ export const getTeamMembers = async (req, res) => {
                 email: owner.email,
                 image: owner.image,
                 role: owner.role || ROLES.ADMIN,
+                workspaceRole: owner.workspaceRole || WORKSPACE_ROLES.ORG_OWNER,
+                maxCampaignBudgetApproval: null,
                 isOwner: true,
                 status: owner.status || "active",
             });
@@ -43,6 +50,8 @@ export const getTeamMembers = async (req, res) => {
                 email: user?.email || row.email || null,
                 image: user?.image || null,
                 role: user?.role || row.role || ROLES.ADMIN,
+                workspaceRole: user?.workspaceRole || row.workspaceRole || "VIEWER",
+                maxCampaignBudgetApproval: row.maxCampaignBudgetApproval ?? null,
                 isOwner: false,
                 status: user ? "active" : row.status,
             });
@@ -61,6 +70,10 @@ export const inviteTeamMember = async (req, res) => {
         const ownerId = resolveTargetWorkspace(req);
         const email = String(req.body.email || "").trim().toLowerCase();
         const role = String(req.body.role || ROLES.ADMIN).toUpperCase();
+        const workspaceRole = resolveWorkspaceRole(req.body.workspaceRole);
+        const maxBudget = req.body.maxCampaignBudgetApproval != null && req.body.maxCampaignBudgetApproval !== ""
+            ? Number(req.body.maxCampaignBudgetApproval)
+            : null;
         if (!email) return res.status(400).json({ success: false, message: "email is required" });
 
         const check = validateRoleAssignment(req, role);
@@ -93,6 +106,7 @@ export const inviteTeamMember = async (req, res) => {
                 });
             }
             targetUser.role = role;
+            targetUser.workspaceRole = workspaceRole;
             targetUser.roleGrantedBy = String(req.user._id);
             targetUser.roleChangedAt = new Date();
             targetUser.workspace = { owner: ownerId, name: targetUser.workspace?.name || ownerUser.name };
@@ -108,6 +122,8 @@ export const inviteTeamMember = async (req, res) => {
                     userId: memberKey,
                     email,
                     role,
+                    workspaceRole,
+                    maxCampaignBudgetApproval: maxBudget,
                     status: targetUser ? "active" : "invited",
                     invitedBy: String(req.user._id),
                 },
@@ -121,7 +137,7 @@ export const inviteTeamMember = async (req, res) => {
             resourceType: "team_member",
             resourceId: memberKey,
             workspaceOwnerId: ownerId,
-            metadata: { email, role },
+            metadata: { email, role, workspaceRole },
         });
 
         res.status(200).json({
@@ -129,6 +145,7 @@ export const inviteTeamMember = async (req, res) => {
             message: targetUser ? "Member added to workspace" : "Invitation created",
             email,
             role,
+            workspaceRole,
         });
     } catch (error) {
         if (error?.code === 11000) return res.status(409).json({ success: false, message: "That member is already in the workspace" });
@@ -148,9 +165,14 @@ export const updateMemberRole = async (req, res) => {
             return res.status(404).json({ success: false, message: "Member not found in this workspace", code: "WORKSPACE_NOT_FOUND" });
         }
 
-        const role = String(req.body.role || "").toUpperCase();
+        const role = String(req.body.role || ROLES.ADMIN).toUpperCase();
         const check = validateRoleAssignment(req, role);
         if (!check.ok) return res.status(check.status).json({ success: false, message: check.message, code: check.code });
+
+        const workspaceRole = req.body.workspaceRole ? resolveWorkspaceRole(req.body.workspaceRole) : undefined;
+        const maxBudget = req.body.maxCampaignBudgetApproval !== undefined
+            ? (req.body.maxCampaignBudgetApproval === null || req.body.maxCampaignBudgetApproval === "" ? null : Number(req.body.maxCampaignBudgetApproval))
+            : undefined;
 
         if (String(member._id) === ownerId && !isPlatformRole(req.user.role)) {
             return res.status(403).json({
@@ -160,25 +182,30 @@ export const updateMemberRole = async (req, res) => {
             });
         }
 
+        const userSet = { role, roleGrantedBy: String(req.user._id), roleChangedAt: new Date() };
+        if (workspaceRole) userSet.workspaceRole = workspaceRole;
         const updated = await User.findByIdAndUpdate(
             member._id,
-            { $set: { role, roleGrantedBy: String(req.user._id), roleChangedAt: new Date() } },
+            { $set: userSet },
             { new: true }
         ).select("-password");
 
-        await TeamMember.updateOne({ ownerId, userId: String(member._id) }, { $set: { role } });
+        const memberSet = { role };
+        if (workspaceRole) memberSet.workspaceRole = workspaceRole;
+        if (maxBudget !== undefined) memberSet.maxCampaignBudgetApproval = maxBudget;
+        await TeamMember.updateOne({ ownerId, userId: String(member._id) }, { $set: memberSet });
         await logAudit({
             req,
             action: "team.role_update",
             resourceType: "user",
             resourceId: member._id,
             workspaceOwnerId: ownerId,
-            metadata: { newRole: role },
+            metadata: { newRole: role, workspaceRole },
         });
 
         res.status(200).json({
             success: true,
-            member: { id: updated._id, name: updated.name, email: updated.email, role: updated.role },
+            member: { id: updated._id, name: updated.name, email: updated.email, role: updated.role, workspaceRole: updated.workspaceRole },
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });

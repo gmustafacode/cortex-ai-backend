@@ -1,5 +1,10 @@
 import axios from "axios";
-import { AdProviderError, classifyAdHttpError, getDefaultAdCallbackUrl } from "./baseAdProvider.js";
+import {
+    AdProviderError,
+    classifyAdHttpError,
+    getDefaultAdCallbackUrl,
+    resolveAdProviderCredential,
+} from "./baseAdProvider.js";
 
 const LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization";
 const LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken";
@@ -8,8 +13,8 @@ const LINKEDIN_ADS_SCOPES = ["openid", "profile", "email", "r_ads", "rw_ads", "r
 
 function getCredentials() {
     return {
-        clientId: (process.env.LINKEDIN_ADS_CLIENT_ID || "").trim(),
-        clientSecret: (process.env.LINKEDIN_ADS_CLIENT_SECRET || "").trim(),
+        clientId: resolveAdProviderCredential("linkedin_ads", "LINKEDIN_ADS_CLIENT_ID"),
+        clientSecret: resolveAdProviderCredential("linkedin_ads", "LINKEDIN_ADS_CLIENT_SECRET"),
     };
 }
 

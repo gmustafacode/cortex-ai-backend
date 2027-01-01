@@ -1,13 +1,18 @@
 import axios from "axios";
-import { AdProviderError, classifyAdHttpError, getDefaultAdCallbackUrl } from "./baseAdProvider.js";
+import {
+    AdProviderError,
+    classifyAdHttpError,
+    getDefaultAdCallbackUrl,
+    resolveAdProviderCredential,
+} from "./baseAdProvider.js";
 
 const TIKTOK_ADS_AUTH_URL = "https://business-api.tiktok.com/portal/auth";
 const TIKTOK_ADS_BASE = "https://business-api.tiktok.com/open_api/v1.3";
 
 function getCredentials() {
     return {
-        appId: (process.env.TIKTOK_ADS_APP_ID || "").trim(),
-        secret: (process.env.TIKTOK_ADS_SECRET || "").trim(),
+        appId: resolveAdProviderCredential("tiktok_ads", "TIKTOK_ADS_APP_ID"),
+        secret: resolveAdProviderCredential("tiktok_ads", "TIKTOK_ADS_SECRET"),
     };
 }
 

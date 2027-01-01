@@ -1,6 +1,21 @@
 import { decrypt, isEncrypted } from "../../utils/encryption.js";
 import { envConfig } from "../../config/env.js";
 
+const dynamicAdProviderCreds = new Map();
+
+export function setDynamicAdProviderCredentials(providerKey, creds = {}) {
+    const key = String(providerKey || "").toLowerCase().trim();
+    if (!key) return;
+    dynamicAdProviderCreds.set(key, { ...creds });
+}
+
+export function resolveAdProviderCredential(providerKey, envName) {
+    const fromEnv = (process.env[envName] || "").trim();
+    if (fromEnv) return fromEnv;
+    const bag = dynamicAdProviderCreds.get(String(providerKey || "").toLowerCase().trim());
+    return bag && typeof bag[envName] === "string" ? bag[envName].trim() : "";
+}
+
 export class AdProviderError extends Error {
     constructor(message, { code = "AD_PROVIDER_ERROR", status = 500, retryable = false, needsReauth = false, details = null } = {}) {
         super(message);

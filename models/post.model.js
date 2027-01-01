@@ -45,6 +45,11 @@ const postSchema = new mongoose.Schema({
     tags: [{ type: String }],
     isShort: { type: Boolean, default: false },
     channelSettings: { type: mongoose.Schema.Types.Mixed, default: {} },
+    masterContent: { type: mongoose.Schema.Types.Mixed, default: null },
+    aiVariants: { type: mongoose.Schema.Types.Mixed, default: {} },
+    userEditedVariants: { type: mongoose.Schema.Types.Mixed, default: {} },
+    approvedPayloads: { type: mongoose.Schema.Types.Mixed, default: {} },
+    mediaAssetId: { type: mongoose.Schema.Types.ObjectId, ref: "MediaAsset", default: null },
     platformResults: { type: mongoose.Schema.Types.Mixed, default: {} },
     resultUrl: { type: String, default: null },
     

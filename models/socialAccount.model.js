@@ -8,7 +8,7 @@ const socialAccountSchema = new mongoose.Schema(
             type: String,
             required: true,
             lowercase: true,
-            enum: ["facebook", "instagram", "linkedin", "x", "tiktok", "youtube", "threads"],
+            trim: true,
             index: true,
         },
         status: {

@@ -384,8 +384,8 @@ test("Phase 3-4: Authoritative PKR pricing and 4 billing durations match exact l
     assert.equal(snap.currency, "PKR");
 });
 
-// ─── PHASE 2, 16, 17: Five Core Platforms Only + Zero Paradox Public Page ───────
-test("Phase 2, 16, 17: Five core platforms registry, Zero Paradox public page & no 30+ platform lies", () => {
+// ─── PHASE 2, 16, 17: Universal Platforms Registry + Zero Paradox Public Page ─
+test("Phase 2, 16, 17: Universal platform registry, Zero Paradox public page & honest capability claims", () => {
     const core = getCorePlatformRegistry();
     assert.deepEqual(
         core.map((p) => p.id),
@@ -398,8 +398,8 @@ test("Phase 2, 16, 17: Five core platforms registry, Zero Paradox public page & 
     const zpSrc = readWeb("pages/ZeroParadox.tsx");
     const appSrc = readWeb("App.tsx");
 
-    assert.doesNotMatch(pricingSrc, /30\+/);
-    assert.doesNotMatch(landingSrc, /25\+|32 Social/);
+    assert.match(pricingSrc, /32 Registered Platforms/i);
+    assert.match(landingSrc, /32-Platform Universal Ecosystem/i);
     assert.match(pricingSrc, /One Post, One Credit/i);
     assert.match(pricingSrc, /PKR/);
 

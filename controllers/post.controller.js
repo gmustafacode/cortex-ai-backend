@@ -9,9 +9,11 @@ import { reservePostCredit, commitPostCredit, releasePostCredit } from "../servi
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { parseScheduledDateTime, isValidTimeZone, normalizeTimeZone } from "../utils/timezone.js";
 import {
+    buildCanonicalPayload,
     buildPlatformPostUrl,
     getPlatformLabel,
     normalizePlatformId,
+    validateFormatCompatibility,
     validatePlatformPostPayload,
 } from "../utils/platformCatalog.js";
 
@@ -119,6 +121,11 @@ export const createPost = async (req, res) => {
             channelSettings = {},
             platformConfigs = {},
             uploadSessionId,
+            masterContent = null,
+            aiVariants = {},
+            userEditedVariants = {},
+            approvedPayloads = {},
+            mediaAssetId = null,
         } = req.body;
 
         const baseText = String(content ?? contentText ?? "").trim();
@@ -198,12 +205,16 @@ export const createPost = async (req, res) => {
             };
 
             if (status !== "draft") {
+                const fmtCheck = validateFormatCompatibility(plt, pltPostType);
+                if (!fmtCheck.supported) validationErrors.push(fmtCheck.reason);
                 const check = validatePlatformPostPayload(plt, pltPayload);
                 if (!check.valid) validationErrors.push(...check.errors);
             } else if (!pltPayload.contentText && pltPayload.mediaUrls.length === 0) {
                 pltPayload.contentText = "(Draft)";
             }
 
+            pltPayload.variantSource = cfg.variantSource || (userEditedVariants?.[plt] ? "user_edited" : aiVariants?.[plt] ? "ai_generated" : "manual");
+            pltPayload.canonicalPayload = approvedPayloads?.[plt] || buildCanonicalPayload(plt, pltPayload);
             resolvedPlatformPayloads.push(pltPayload);
         }
 
@@ -236,6 +247,11 @@ export const createPost = async (req, res) => {
             platformConfigs: effectiveConfigs,
         };
 
+        const canonicalMap = {};
+        for (const item of resolvedPlatformPayloads) {
+            canonicalMap[item.platform] = item.canonicalPayload;
+        }
+
         // Always create parent Post first so child ScheduledPost docs link cleanly via postId
         const mainPost = await Post.create({
             userId: req.userId,
@@ -253,6 +269,11 @@ export const createPost = async (req, res) => {
             targetId: primaryPayload.targetId,
             targetType: primaryPayload.targetType,
             channelSettings: mergedChannelSettings,
+            masterContent: masterContent || { text: baseText, contentType: primaryPayload.postType, mediaUrls: mergedBaseMedia },
+            aiVariants: aiVariants || {},
+            userEditedVariants: userEditedVariants || {},
+            approvedPayloads: canonicalMap,
+            mediaAssetId: mediaAssetId || undefined,
             timezone: resolvedTz,
             status: isScheduled ? "scheduled" : (status === "scheduled" ? "queued" : status),
             scheduledAt: scheduledUtcDate || undefined,
@@ -348,6 +369,9 @@ export const createPost = async (req, res) => {
                     mediaUrl: item.mediaUrl,
                     mediaUrls: item.mediaUrls,
                     channelSettings: mergedChannelSettings,
+                    canonicalPayload: item.canonicalPayload,
+                    variantSource: item.variantSource || "manual",
+                    mediaAssetId: mediaAssetId || undefined,
                     uploadSessionId: item.uploadSessionId,
                     scheduledAt: scheduledUtcDate,
                     timezone: resolvedTz,
@@ -868,26 +892,38 @@ export const publishPostNow = async (req, res) => {
 
         for (const plt of platforms) {
             const cfg = platformConfigs[plt] || {};
-            const pltMediaUrls = Array.isArray(cfg.mediaUrls) && cfg.mediaUrls.length > 0
-                ? cfg.mediaUrls.filter(Boolean)
-                : (cfg.mediaUrl ? [cfg.mediaUrl] : (lockedPost.mediaUrls || []));
+            const approvedCanonical = lockedPost.approvedPayloads?.[plt] || {};
+            const pltMediaUrls = Array.isArray(approvedCanonical.mediaUrls) && approvedCanonical.mediaUrls.length > 0
+                ? approvedCanonical.mediaUrls
+                : Array.isArray(cfg.mediaUrls) && cfg.mediaUrls.length > 0
+                    ? cfg.mediaUrls.filter(Boolean)
+                    : (cfg.mediaUrl ? [cfg.mediaUrl] : (lockedPost.mediaUrls || []));
             const dispatchPayload = {
                 ...lockedPost.toObject(),
                 ...cfg,
+                ...approvedCanonical,
                 _id: lockedPost._id,
                 userId: req.userId,
                 workspaceOwnerId: ownerId,
                 platform: plt,
-                contentText: cfg.contentText ?? cfg.content ?? cfg.caption ?? lockedPost.contentText ?? lockedPost.content ?? "",
+                contentText: approvedCanonical.contentText ?? cfg.contentText ?? cfg.content ?? cfg.caption ?? lockedPost.contentText ?? lockedPost.content ?? "",
                 mediaUrls: pltMediaUrls,
                 mediaUrl: pltMediaUrls[0] || null,
-                postType: (cfg.postType || lockedPost.postType || "TEXT").toUpperCase(),
-                socialAccountId: cfg.socialAccountId || (platforms.length === 1 ? lockedPost.socialAccountId : null),
-                targetId: cfg.targetId || lockedPost.targetId || null,
+                postType: (approvedCanonical.postType || cfg.postType || lockedPost.postType || "TEXT").toUpperCase(),
+                socialAccountId: approvedCanonical.socialAccountId || cfg.socialAccountId || (platforms.length === 1 ? lockedPost.socialAccountId : null),
+                targetId: approvedCanonical.targetId || cfg.targetId || lockedPost.targetId || null,
             };
 
             try {
-                const resItem = await publishPost(dispatchPayload);
+                let resItem;
+                if (plt === "youtube" && cfg.preUploadedVideoId) {
+                    resItem = {
+                        id: String(cfg.preUploadedVideoId),
+                        url: cfg.preUploadedVideoUrl || buildPlatformPostUrl("youtube", cfg.preUploadedVideoId, { isShort: dispatchPayload.isShort }),
+                    };
+                } else {
+                    resItem = await publishPost(dispatchPayload);
+                }
                 publishedPostIds[plt] = resItem.id;
                 platformResults[plt] = {
                     status: "published",

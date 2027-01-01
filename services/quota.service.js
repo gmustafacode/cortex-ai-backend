@@ -310,7 +310,7 @@ export async function getOrCreateSubscription(workspaceOwnerId) {
             billingAnchorDate: new Date(),
             limits: freePlan.limits,
             features: freePlan.features,
-            allowedPlatforms: [...SUPPORTED_CORE_PLATFORM_IDS],
+            allowedPlatforms: [],
             planSnapshot: buildPlanSnapshot(freePlan, "monthly"),
         });
     } else {
@@ -914,7 +914,11 @@ export async function isPlatformAllowedForWorkspace(workspaceOwnerId, platform) 
     if (Array.isArray(sub.disabledPlatforms) && sub.disabledPlatforms.includes(plat)) {
         return { allowed: false, reason: `Platform "${plat}" is disabled for this workspace by administrator.` };
     }
-    if (Array.isArray(sub.allowedPlatforms) && sub.allowedPlatforms.length > 0 && !sub.allowedPlatforms.includes(plat)) {
+    const rawAllowed = Array.isArray(sub.allowedPlatforms) ? sub.allowedPlatforms : [];
+    const isLegacyFiveDefault =
+        rawAllowed.length === SUPPORTED_CORE_PLATFORM_IDS.length &&
+        SUPPORTED_CORE_PLATFORM_IDS.every((p) => rawAllowed.includes(p));
+    if (rawAllowed.length > 0 && !isLegacyFiveDefault && !rawAllowed.includes(plat)) {
         return { allowed: false, reason: `Platform "${plat}" is not included in this workspace's allowed platforms.` };
     }
     return { allowed: true };

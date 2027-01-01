@@ -1,5 +1,10 @@
 import axios from "axios";
-import { AdProviderError, classifyAdHttpError, getDefaultAdCallbackUrl } from "./baseAdProvider.js";
+import {
+    AdProviderError,
+    classifyAdHttpError,
+    getDefaultAdCallbackUrl,
+    resolveAdProviderCredential,
+} from "./baseAdProvider.js";
 
 const GRAPH_VERSION = process.env.META_ADS_API_VERSION || process.env.FACEBOOK_API_VERSION || "v22.0";
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -76,8 +81,8 @@ export function mapMetaPlacements(placements = []) {
 }
 
 function getAppCredentials() {
-    const clientId = (process.env.META_ADS_APP_ID || process.env.FACEBOOK_APP_ID || "").trim();
-    const clientSecret = (process.env.META_ADS_APP_SECRET || process.env.FACEBOOK_APP_SECRET || "").trim();
+    const clientId = resolveAdProviderCredential("meta_ads", "META_ADS_APP_ID") || resolveAdProviderCredential("meta_ads", "FACEBOOK_APP_ID");
+    const clientSecret = resolveAdProviderCredential("meta_ads", "META_ADS_APP_SECRET") || resolveAdProviderCredential("meta_ads", "FACEBOOK_APP_SECRET");
     return { clientId, clientSecret };
 }
 

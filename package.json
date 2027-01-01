@@ -8,6 +8,7 @@
     "start": "node index.js",
     "dev": "nodemon index.js",
     "build": "node scripts/build-check.js",
+    "verify:indexes": "node scripts/verify-db-indexes.js",
     "test": "node --test tests/*.test.js",
     "test:isolation": "node --test tests/isolation.test.js",
     "test:rbac": "node --test tests/rbac.test.js"

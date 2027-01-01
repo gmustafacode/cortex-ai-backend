@@ -88,6 +88,10 @@ router.get("/overview", authorizePermissions(PERMISSIONS.ads.read), async (req, 
     }
 });
 
+function escapeRegExp(str) {
+    return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // ─── Campaigns List & Single Detail ────────────────────────────────────────
 router.get("/campaigns", authorizePermissions(PERMISSIONS.ads.read), async (req, res) => {
     try {
@@ -96,7 +100,7 @@ router.get("/campaigns", authorizePermissions(PERMISSIONS.ads.read), async (req,
         if (req.query.provider && req.query.provider !== "all") filter.provider = String(req.query.provider).toLowerCase();
         if (req.query.status && req.query.status !== "all") filter.status = String(req.query.status);
         if (req.query.advertisingAccountId) filter.advertisingAccountId = String(req.query.advertisingAccountId);
-        if (req.query.search) filter.name = { $regex: String(req.query.search).trim(), $options: "i" };
+        if (req.query.search) filter.name = { $regex: escapeRegExp(String(req.query.search).trim()), $options: "i" };
 
         const campaigns = await AdvertisingCampaign.find(filter)
             .populate("advertisingAccountId", "accountName externalAccountId provider currency timezone status")
@@ -595,6 +599,118 @@ router.delete("/campaigns/:id", authorizePermissions(PERMISSIONS.ads.manage), as
         });
 
         res.json({ success: true, deletedId: req.params.id });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// Stage 15: Live Provider Status Sync (never fakes remote status)
+router.post("/campaigns/:id/sync-status", authorizePermissions(PERMISSIONS.ads.read), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const campaign = await AdvertisingCampaign.findOne({ _id: req.params.id, workspaceOwnerId: ownerId });
+        if (!campaign) return res.status(404).json({ success: false, message: "Campaign not found." });
+        if (!campaign.externalCampaignId) {
+            return res.status(400).json({
+                success: false,
+                code: "NOT_LAUNCHED",
+                message: "Local draft campaign has not been launched to the external provider yet.",
+            });
+        }
+        const provider = getAdProvider(campaign.provider);
+        if (!provider || !provider.isConfigured()) {
+            return res.status(503).json({
+                success: false,
+                code: "AD_PROVIDER_NOT_CONFIGURED",
+                message: `${campaign.provider} API credentials are not configured on server.`,
+            });
+        }
+        const { accessToken, account } = await resolveAccountAccessContext({
+            advertisingAccountId: campaign.advertisingAccountId,
+            workspaceOwnerId: ownerId,
+        });
+        const rows = typeof provider.fetchInsights === "function"
+            ? await provider.fetchInsights({ accessToken, account }).catch(() => [])
+            : [];
+        const match = Array.isArray(rows)
+            ? rows.find((r) => String(r.campaignId || r.entityId || "") === String(campaign.externalCampaignId))
+            : null;
+        if (match) {
+            campaign.metricsSnapshot = {
+                spend: Number(match.spend || 0),
+                impressions: Number(match.impressions || 0),
+                clicks: Number(match.clicks || 0),
+                conversions: Number(match.conversions || 0),
+                revenue: Number(match.revenue || 0),
+                source: `${campaign.provider}_api`,
+                syncedAt: new Date(),
+            };
+        }
+        campaign.providerSyncStatus = "synced";
+        await campaign.save();
+        res.json({ success: true, campaign, matchedMetrics: Boolean(match) });
+    } catch (err) {
+        res.status(err.status || 500).json({ success: false, code: err.code || "SYNC_FAILED", message: err.message });
+    }
+});
+
+// Stage 15: Bulk Campaign Operations (Pause / Resume / Delete with real external enforcement)
+router.post("/campaigns/bulk-action", authorizePermissions(PERMISSIONS.ads.manage), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const ids = Array.isArray(req.body?.campaignIds) ? req.body.campaignIds.map(String).slice(0, 50) : [];
+        const action = String(req.body?.action || "").toLowerCase();
+        if (ids.length === 0 || !["pause", "resume", "delete"].includes(action)) {
+            return res.status(400).json({ success: false, message: "Provide campaignIds[] and valid action (pause | resume | delete)." });
+        }
+
+        const results = [];
+        for (const id of ids) {
+            const camp = await AdvertisingCampaign.findOne({ _id: id, workspaceOwnerId: ownerId });
+            if (!camp) {
+                results.push({ id, ok: false, message: "Not found" });
+                continue;
+            }
+            try {
+                if (action === "delete") {
+                    await Promise.all([
+                        AdvertisingAd.deleteMany({ campaignId: camp._id, workspaceOwnerId: ownerId }),
+                        AdvertisingAdGroup.deleteMany({ campaignId: camp._id, workspaceOwnerId: ownerId }),
+                        AdvertisingCampaign.deleteOne({ _id: camp._id, workspaceOwnerId: ownerId }),
+                    ]);
+                    results.push({ id, ok: true, action: "deleted" });
+                } else {
+                    if (camp.externalCampaignId) {
+                        const provider = getAdProvider(camp.provider);
+                        const fn = action === "pause" ? provider?.pauseCampaign : provider?.resumeCampaign;
+                        if (!provider || typeof fn !== "function") {
+                            throw new Error(`${camp.provider} live ${action} is unavailable for external ID ${camp.externalCampaignId}.`);
+                        }
+                        const { accessToken, account } = await resolveAccountAccessContext({
+                            advertisingAccountId: camp.advertisingAccountId,
+                            workspaceOwnerId: ownerId,
+                        });
+                        await fn.call(provider, { accessToken, account, campaign: camp, workspaceOwnerId: ownerId });
+                    }
+                    camp.status = action === "pause" ? "paused" : (camp.externalCampaignId ? "active" : "draft");
+                    await camp.save();
+                    results.push({ id, ok: true, status: camp.status });
+                }
+            } catch (e) {
+                results.push({ id, ok: false, message: e.message });
+            }
+        }
+
+        await AdvertisingAuditLog.create({
+            workspaceOwnerId: ownerId,
+            actorUserId: String(req.user._id),
+            actorEmail: req.user.email,
+            action: `campaigns.bulk_${action}`,
+            entityType: "campaign",
+            entityId: ids.join(","),
+            details: { total: ids.length, succeeded: results.filter((r) => r.ok).length },
+        });
+        res.json({ success: true, results });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }

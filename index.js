@@ -10,7 +10,9 @@ import { startScheduler } from "./services/scheduler.service.js";
 import User from "./models/user.model.js";
 import Workspace from "./models/workspace.model.js";
 import { ensurePlatformConfigs } from "./controllers/platform.controller.js";
-import { getConfiguredProviders } from "./services/aiProvider.service.js";
+import { UNIVERSAL_PLATFORM_IDS } from "./utils/platformCatalog.js";
+import { getConfiguredProviders, ensureAiCatalogSeeded } from "./services/aiProvider.service.js";
+import aiAdminRoutes from "./routes/aiAdmin.routes.js";
 
 // Core Feature Routes
 import authRoutes from "./routes/auth.routes.js";
@@ -67,6 +69,14 @@ import metaAdsRoutes from "./routes/metaAds.routes.js";
 import googleAdsRoutes from "./routes/googleAds.routes.js";
 import tiktokAdsRoutes from "./routes/tiktokAds.routes.js";
 import linkedinAdsRoutes from "./routes/linkedinAds.routes.js";
+import xAdsRoutes from "./routes/xAds.routes.js";
+import pinterestAdsRoutes from "./routes/pinterestAds.routes.js";
+import snapchatAdsRoutes from "./routes/snapchatAds.routes.js";
+import microsoftAdsRoutes from "./routes/microsoftAds.routes.js";
+import redditAdsRoutes from "./routes/redditAds.routes.js";
+import adsSuiteRoutes from "./routes/adsSuite.routes.js";
+import adsIntelligenceRoutes from "./routes/adsIntelligence.routes.js";
+import superAdminAdsRoutes, { hydrateAdProviderCredentialsFromDB } from "./routes/superAdminAds.routes.js";
 
 const bootstrapSuperAdmin = async () => {
     try {
@@ -109,6 +119,8 @@ const ensureServerlessInit = async () => {
             await connectDB();
             await bootstrapSuperAdmin();
             await ensurePlatformConfigs();
+            await hydrateAdProviderCredentialsFromDB().catch(() => {});
+            await ensureAiCatalogSeeded().catch(() => {});
         })().catch((err) => {
             initPromise = null;
             throw err;
@@ -175,7 +187,8 @@ export function createApp() {
             name: "Cortex AI API",
             status: "healthy",
             database: "MongoDB",
-            platforms: ["facebook", "instagram", "linkedin", "x", "tiktok", "youtube", "threads"],
+            platformCount: UNIVERSAL_PLATFORM_IDS.length,
+            platforms: UNIVERSAL_PLATFORM_IDS,
         });
     });
 
@@ -232,8 +245,17 @@ export function createApp() {
     app.use("/api/ads/google", googleAdsRoutes);
     app.use("/api/ads/tiktok", tiktokAdsRoutes);
     app.use("/api/ads/linkedin", linkedinAdsRoutes);
+    app.use("/api/ads/x", xAdsRoutes);
+    app.use("/api/ads/pinterest", pinterestAdsRoutes);
+    app.use("/api/ads/snapchat", snapchatAdsRoutes);
+    app.use("/api/ads/microsoft", microsoftAdsRoutes);
+    app.use("/api/ads/reddit", redditAdsRoutes);
+    app.use("/api/ads/suite", adsSuiteRoutes);
+    app.use("/api/ads", adsIntelligenceRoutes);
     app.use("/api/ads", adAccountsRoutes);
     app.use("/api/ads", adsManagerRoutes);
+    app.use("/api/super-admin/ads", superAdminAdsRoutes);
+    app.use("/api/super-admin/ai", aiAdminRoutes);
     app.use("/api/super-admin", adminRoutes);
 
     // 7 Social Platform Adapter Routes
@@ -285,6 +307,8 @@ const startServer = async () => {
     await connectDB();
     await bootstrapSuperAdmin();
     await ensurePlatformConfigs();
+    await hydrateAdProviderCredentialsFromDB().catch(() => {});
+    await ensureAiCatalogSeeded().catch(() => {});
     startScheduler();
 
     const port = envConfig.port;

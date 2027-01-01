@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import express from "express";
 import authMiddleware from "../middleware/auth.js";
 import { authorizePermissions } from "../middleware/rbac.js";
@@ -10,13 +11,235 @@ import {
     suggestAiTopics,
     refinePostContent,
 } from "../controllers/ai.controller.js";
-import { generateCompletion, getConfiguredProviders } from "../services/aiProvider.service.js";
+import AiModel from "../models/aiModel.model.js";
+import AiProvider from "../models/aiProvider.model.js";
+import AiAgentRun from "../models/aiAgentRun.model.js";
+import Preference from "../models/preference.model.js";
+import { generateCompletion, getConfiguredProviders, ensureAiCatalogSeeded } from "../services/aiProvider.service.js";
+import { generateMultiPlatformPackage } from "../services/aiOrchestrator.service.js";
 import { reserveAiCredits, commitAiCredits, releaseAiCredits } from "../services/quota.service.js";
+import { parseJsonLenient } from "../services/aiAdapters.service.js";
 
 const router = express.Router();
 
 router.get("/providers", authMiddleware, (_req, res) => {
     res.json({ success: true, providers: getConfiguredProviders() });
+});
+
+/**
+ * Customer-safe AI options endpoint (no secrets, endpoints, or admin internals exposed).
+ */
+router.get("/options", authMiddleware, async (req, res) => {
+    try {
+        await ensureAiCatalogSeeded().catch(() => {});
+        const [models, providers, prefs] = await Promise.all([
+            AiModel.find({ enabled: true }).sort({ priority: 1 }).lean().catch(() => []),
+            AiProvider.find({ enabled: true, category: { $ne: "search_rag" } }).select("providerId name isFreeTier healthStatus").lean().catch(() => []),
+            Preference.findOne({ userId: req.user._id }).select("preferredAiModel preferredAiProvider aiQualityMode aiOutputLength aiLanguage allowAiFallback contentTone").lean().catch(() => null),
+        ]);
+        const activeProviderSet = new Set(providers.filter((p) => p.isFreeTier && p.healthStatus !== "invalid_credentials").map((p) => p.providerId));
+        const safeModels = models
+            .filter((m) => m.freeTierEligible && activeProviderSet.has(m.providerId))
+            .slice(0, 25)
+            .map((m) => ({
+                id: m.modelId,
+                providerId: m.providerId,
+                displayName: m.displayName,
+                taskTypes: m.taskTypes || [],
+                isDefault: Boolean(m.isDefault),
+            }));
+
+        res.json({
+            success: true,
+            models: safeModels,
+            preferences: {
+                preferredAiModel: prefs?.preferredAiModel || "auto",
+                preferredAiProvider: prefs?.preferredAiProvider || "auto",
+                aiQualityMode: prefs?.aiQualityMode || "free_first",
+                aiOutputLength: prefs?.aiOutputLength || "medium",
+                aiLanguage: prefs?.aiLanguage || "English",
+                allowAiFallback: prefs?.allowAiFallback !== false,
+                contentTone: prefs?.contentTone || "Professional",
+            },
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+/**
+ * Unified One-Click Multi-Platform Generation for Studio Composer.
+ * Generates tailored variants for all selected platforms in ONE coordinated AI operation.
+ */
+router.post("/generate-all", authMiddleware, authorizePermissions(PERMISSIONS.content.create), async (req, res) => {
+    let reservation = null;
+    try {
+        const {
+            masterContent,
+            topic,
+            platforms = ["facebook", "instagram", "youtube", "tiktok", "linkedin"],
+            contentType = "text",
+            mediaMeta = {},
+            keywords = [],
+            language = null,
+            tone = null,
+            audience = null,
+            objective = "",
+            cta = "",
+            linkUrl = "",
+            includeWebResearch = false,
+            preferredModel = null,
+            preferredProvider = null,
+            strategy = null,
+            outputLength = null,
+            idempotencyKey = null,
+        } = req.body || {};
+
+        const brief = String(masterContent || topic || "").trim();
+        if (!brief) {
+            return res.status(400).json({ success: false, message: "masterContent or topic is required." });
+        }
+        const platformList = Array.isArray(platforms) && platforms.length ? platforms : ["facebook", "instagram", "youtube", "tiktok", "linkedin"];
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+
+        reservation = await reserveAiCredits({
+            workspaceOwnerId: ownerId,
+            userId: req.user._id,
+            operation: platformList.length > 1 ? "multi_platform_package" : "platform_post_package",
+            platformCount: platformList.length,
+            idempotencyKey: idempotencyKey ? `genall:${ownerId}:${idempotencyKey}` : null,
+        });
+        if (!reservation.allowed) {
+            return res.status(402).json({
+                success: false,
+                code: "QUOTA_EXCEEDED",
+                window: reservation.window,
+                message: `AI credit quota exhausted (${reservation.window}: ${reservation.used}/${reservation.limit}).`,
+            });
+        }
+
+        const result = await generateMultiPlatformPackage({
+            userId: req.user._id,
+            workspaceOwnerId: ownerId,
+            masterContent: brief,
+            platforms: platformList,
+            contentType,
+            mediaMeta,
+            keywords,
+            language,
+            tone,
+            audience,
+            objective,
+            cta,
+            linkUrl,
+            includeWebResearch: Boolean(includeWebResearch),
+            preferredModel,
+            preferredProvider,
+            strategy,
+            outputLength,
+            idempotencyKey: idempotencyKey || crypto.randomBytes(6).toString("hex"),
+        });
+
+        await commitAiCredits(reservation.ledgerId);
+        return res.json({
+            success: true,
+            ...result,
+            creditsCharged: reservation.cost,
+        });
+    } catch (err) {
+        if (reservation?.ledgerId) await releaseAiCredits(reservation.ledgerId, err.message).catch(() => {});
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code || "AI_GENERATION_FAILED",
+            message: err.message,
+        });
+    }
+});
+
+/**
+ * Regenerate content for ONE selected platform without modifying sibling variants.
+ */
+router.post("/regenerate-platform", authMiddleware, authorizePermissions(PERMISSIONS.content.create), async (req, res) => {
+    let reservation = null;
+    try {
+        const { platform, masterContent, topic, contentType = "text", keywords = [], language, tone, audience, cta, linkUrl, includeWebResearch = false } = req.body || {};
+        const brief = String(masterContent || topic || "").trim();
+        if (!platform || !brief) {
+            return res.status(400).json({ success: false, message: "platform and masterContent are required." });
+        }
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        reservation = await reserveAiCredits({
+            workspaceOwnerId: ownerId,
+            userId: req.user._id,
+            operation: "platform_post_package",
+            platformCount: 1,
+        });
+        if (!reservation.allowed) {
+            return res.status(402).json({
+                success: false,
+                code: "QUOTA_EXCEEDED",
+                window: reservation.window,
+                message: `AI credit quota exhausted (${reservation.window}: ${reservation.used}/${reservation.limit}).`,
+            });
+        }
+
+        const result = await generateMultiPlatformPackage({
+            userId: req.user._id,
+            workspaceOwnerId: ownerId,
+            masterContent: brief,
+            platforms: [platform],
+            contentType,
+            keywords,
+            language,
+            tone,
+            audience,
+            cta,
+            linkUrl,
+            includeWebResearch: Boolean(includeWebResearch),
+        });
+
+        await commitAiCredits(reservation.ledgerId);
+        const normPlt = result.platforms[0];
+        return res.json({
+            success: true,
+            platform: normPlt,
+            variant: result.variants[normPlt],
+            provider: result.provider,
+            model: result.model,
+            fallbackUsed: result.fallbackUsed,
+            statusMessage: result.statusMessage,
+            creditsCharged: reservation.cost,
+        });
+    } catch (err) {
+        if (reservation?.ledgerId) await releaseAiCredits(reservation.ledgerId, err.message).catch(() => {});
+        return res.status(err.status || 500).json({ success: false, code: err.code, message: err.message });
+    }
+});
+
+// Workflow Run History & Cancellation
+router.get("/runs", authMiddleware, authorizePermissions(PERMISSIONS.content.read), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const runs = await AiAgentRun.find({ workspaceOwnerId: ownerId }).sort({ createdAt: -1 }).limit(30).lean();
+        res.json({ success: true, runs });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.post("/runs/:runId/cancel", authMiddleware, authorizePermissions(PERMISSIONS.content.update), async (req, res) => {
+    try {
+        const ownerId = resolveWorkspaceOwnerId(req.user);
+        const run = await AiAgentRun.findOneAndUpdate(
+            { runId: req.params.runId, workspaceOwnerId: ownerId, status: { $in: ["running", "awaiting_approval"] } },
+            { $set: { status: "cancelled", cancelledAt: new Date() } },
+            { new: true }
+        );
+        if (!run) return res.status(404).json({ success: false, message: "Active workflow run not found." });
+        res.json({ success: true, run });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
 });
 
 router.post("/generate", authMiddleware, authorizePermissions(PERMISSIONS.content.create), generatePostContent);
@@ -47,11 +270,11 @@ router.post("/hashtags", authMiddleware, authorizePermissions(PERMISSIONS.conten
                 { role: "system", content: `Return JSON {"hashtags":["#tag1",...]} with ${count} relevant, high-reach and niche hashtags for ${platform}. Never invent search volumes or metrics. No spaces inside tags.` },
                 { role: "user", content: topic },
             ],
-            { workspaceOwnerId: ownerId, json: true, max_tokens: 300, temperature: 0.6 }
+            { workspaceOwnerId: ownerId, userId: req.user._id, alreadyReservedCredit: true, taskType: "seo", agentName: "hashtag_agent", json: true, max_tokens: 300, temperature: 0.6 }
         );
         let hashtags = [];
         try {
-            const parsed = JSON.parse(result.content);
+            const parsed = result.parsed || parseJsonLenient(result.content);
             hashtags = Array.isArray(parsed.hashtags) ? parsed.hashtags : [];
         } catch {
             hashtags = result.content.match(/#[A-Za-z0-9_]+/g) || [];
@@ -99,10 +322,10 @@ router.post("/seo", authMiddleware, authorizePermissions(PERMISSIONS.content.cre
                 },
                 { role: "user", content: `Platform: ${platform}\nSubject/Draft: ${topic}\nTarget keywords: ${keywords || "relevant industry terms"}` },
             ],
-            { workspaceOwnerId: ownerId, json: true, max_tokens: 650, temperature: 0.5 }
+            { workspaceOwnerId: ownerId, userId: req.user._id, alreadyReservedCredit: true, taskType: "seo", agentName: "seo_agent", json: true, max_tokens: 650, temperature: 0.5 }
         );
         let seo = {};
-        try { seo = JSON.parse(result.content); } catch { seo = { longDescription: result.content }; }
+        try { seo = result.parsed || parseJsonLenient(result.content); } catch { seo = { longDescription: result.content }; }
         if (!seo || (!seo.title && !seo.longDescription)) {
             await releaseAiCredits(reservation.ledgerId, "SEO returned empty payload");
             return res.status(502).json({ success: false, message: "SEO assistant produced no output; credits not deducted." });
@@ -140,10 +363,10 @@ router.post("/weekly-plan", authMiddleware, authorizePermissions(PERMISSIONS.con
                 },
                 { role: "user", content: `Niche/Brand: ${niche}\nGoal: ${goal}\nPlatforms: ${platforms}` },
             ],
-            { workspaceOwnerId: ownerId, json: true, max_tokens: 1400, temperature: 0.7 }
+            { workspaceOwnerId: ownerId, userId: req.user._id, alreadyReservedCredit: true, taskType: "planning", agentName: "planning_agent", json: true, max_tokens: 1400, temperature: 0.7 }
         );
         let plan = { days: [] };
-        try { plan = JSON.parse(result.content); } catch { plan = { raw: result.content, days: [] }; }
+        try { plan = result.parsed || parseJsonLenient(result.content); } catch { plan = { raw: result.content, days: [] }; }
         await commitAiCredits(reservation.ledgerId);
         res.json({
             success: true,

@@ -6,6 +6,8 @@ const teamMemberSchema = new mongoose.Schema({
     ownerId: { type: String, required: true, index: true }, // workspace owner (User._id)
     userId: { type: String, required: true, index: true },  // the member (User._id)
     role: { type: String, default: "VIEWER" },
+    workspaceRole: { type: String, default: "EDITOR" },
+    maxCampaignBudgetApproval: { type: Number, default: null },
     status: { type: String, enum: ["active", "invited"], default: "active" },
     email: { type: String, default: null },
     invitedBy: { type: String, default: null },

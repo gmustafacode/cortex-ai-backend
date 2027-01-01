@@ -1,5 +1,10 @@
 import axios from "axios";
-import { AdProviderError, classifyAdHttpError, getDefaultAdCallbackUrl } from "./baseAdProvider.js";
+import {
+    AdProviderError,
+    classifyAdHttpError,
+    getDefaultAdCallbackUrl,
+    resolveAdProviderCredential,
+} from "./baseAdProvider.js";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -25,9 +30,9 @@ export function toGoogleMicros(amount) {
 
 function getCredentials() {
     return {
-        clientId: (process.env.GOOGLE_ADS_CLIENT_ID || "").trim(),
-        clientSecret: (process.env.GOOGLE_ADS_CLIENT_SECRET || "").trim(),
-        developerToken: (process.env.GOOGLE_ADS_DEVELOPER_TOKEN || "").trim(),
+        clientId: resolveAdProviderCredential("google_ads", "GOOGLE_ADS_CLIENT_ID"),
+        clientSecret: resolveAdProviderCredential("google_ads", "GOOGLE_ADS_CLIENT_SECRET"),
+        developerToken: resolveAdProviderCredential("google_ads", "GOOGLE_ADS_DEVELOPER_TOKEN"),
     };
 }
 

@@ -3,16 +3,27 @@ import authMiddleware from "../middleware/auth.js";
 import { authorizePermissions } from "../middleware/rbac.js";
 import { PERMISSIONS } from "../lib/rbac.js";
 import { getConnectedAccounts, disconnectAccount } from "../controllers/social.controller.js";
-import { getAllPlatformCapabilities, getCorePlatformRegistry, SUPPORTED_CORE_PLATFORM_IDS } from "../integrations/registry.js";
+import { getAllPlatformCapabilities, getUniversalPlatformRegistry, SUPPORTED_CORE_PLATFORM_IDS } from "../integrations/registry.js";
 import PlatformConfiguration from "../models/platformConfiguration.model.js";
 import SocialAccount from "../models/socialAccount.model.js";
 import { resolveWorkspaceOwnerId } from "../lib/rbac.js";
 import { checkConnectedAccountLimit } from "../services/quota.service.js";
+import { decrypt, isEncrypted } from "../utils/encryption.js";
+import { setDynamicPlatformCredentials } from "../integrations/extended.adapters.js";
 
 const router = express.Router();
 
 router.get("/capabilities", authMiddleware, async (req, res) => {
-    const configs = await PlatformConfiguration.find({}).lean().catch(() => []);
+    const configs = await PlatformConfiguration.find({}).select("+encryptedCredentials").lean().catch(() => []);
+    for (const c of configs) {
+        if (c.encryptedCredentials && typeof c.encryptedCredentials === "object") {
+            const plain = {};
+            for (const [k, v] of Object.entries(c.encryptedCredentials)) {
+                if (v) plain[k] = isEncrypted(v) ? decrypt(v) : String(v);
+            }
+            setDynamicPlatformCredentials(c.platform, plain);
+        }
+    }
     const statusMap = new Map(configs.map((c) => [c.platform, c]));
     const coreSet = new Set(SUPPORTED_CORE_PLATFORM_IDS);
     const allPlatforms = getAllPlatformCapabilities().map((p) => {
@@ -30,13 +41,17 @@ router.get("/capabilities", authMiddleware, async (req, res) => {
             maintenanceMessage: cfg?.maintenanceMessage || cfg?.pausedReason || null,
         };
     });
-    const corePlatforms = getCorePlatformRegistry().map((cp) => {
-        const full = allPlatforms.find((p) => p.platform === cp.id);
-        return { ...cp, ...(full || {}), platform: cp.id };
-    });
+    const corePlatforms = allPlatforms.filter((p) => coreSet.has(p.platform));
     const ownerId = resolveWorkspaceOwnerId(req.user);
     const accountQuota = await checkConnectedAccountLimit(ownerId).catch(() => ({ allowed: true, used: 0, limit: 2 }));
-    res.json({ success: true, corePlatforms, platforms: allPlatforms, accountQuota });
+    res.json({
+        success: true,
+        totalPlatforms: allPlatforms.length,
+        corePlatforms,
+        platforms: allPlatforms,
+        universalRegistry: getUniversalPlatformRegistry().length,
+        accountQuota,
+    });
 });
 
 router.get("/accounts", authMiddleware, authorizePermissions(PERMISSIONS.socialAccounts.read), getConnectedAccounts);
